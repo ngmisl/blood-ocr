@@ -259,14 +259,22 @@ priv fn areas_below(t: Tiles, share: u32) -> Ink {
 @derive(Copy)
 priv struct Zone { x0: i64, y0: i64, x1: i64, y1: i64 }
 
-/// Tiles of photos and drawings: nowhere a gap as between lines of text.
-priv fn picture_tiles(tiles: Tiles, size: i64) -> Vec<u8> {
-    let (w, h) = (tiles.w, tiles.h)
+/// Tiles of photos and drawings: nowhere a gap as between lines of text. A shaded row of a table is
+/// dark as well, but between its letters there is no ink.
+priv fn picture_tiles(tiles: Tiles, ink: Ink, size: i64) -> Vec<u8> {
+    let (w, h, t) = (tiles.w, tiles.h, tiles.t)
+    let inked = Vec.filled(w * h, 0u64)
+    for y in 0..h * t { for k in ink.rows[y]..ink.rows[y + 1] {
+        let r = ink.runs[k]
+        for x in r.x0.to_u64()..std.num.min(r.x1.to_u64(), w * t) { inked[y / t * w + x / t] += 1 }
+    } }
+    let dark: Vec<bool> = []
+    for i in 0..w * h { dark.push(tiles.mean[i] * 100 < tiles.paper[i] * (if inked[i] * 100 >= 10 * t * t { 85u32 } else { 60u32 })) }
     let sum = Vec.filled((w + 1) * (h + 1), 0u32)
     for y in 0..h {
         let row: u32 = 0
         for x in 0..w {
-            if tiles.mean[y * w + x] * 100 < tiles.paper[y * w + x] * 85 { row += 1 }
+            if dark[y * w + x] { row += 1 }
             sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row
         }
     }
@@ -283,7 +291,7 @@ priv fn picture_tiles(tiles: Tiles, size: i64) -> Vec<u8> {
         let rim: Vec<u64> = []
         for y in 0..h { for x in 0..w {
             let i = y * w + x
-            if out[i] != 0 || tiles.mean[i] * 100 >= tiles.paper[i] * 85 { continue }
+            if out[i] != 0 || !dark[i] { continue }
             if (x > 0 && out[i - 1] != 0) || (x + 1 < w && out[i + 1] != 0) || (y > 0 && out[i - w] != 0) || (y + 1 < h && out[i + w] != 0) { rim.push(i) }
         } }
         for i in rim { out[i] = 1 }
@@ -308,7 +316,7 @@ priv fn mark_pictures(mut ink: Ink, g: Gray) -> Spots {
     for _ in 0..2 {
         let size = ink.size
         let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return spots } }
-        spots = Spots { t: tiles.t.to_i64(), w: tiles.w, h: tiles.h, on: picture_tiles(tiles, size), zones: [] }
+        spots = Spots { t: tiles.t.to_i64(), w: tiles.w, h: tiles.h, on: picture_tiles(tiles, ink, size), zones: [] }
         for i in 0..ink.blobs.len() {
             ink.pic[i] = in_spots(spots, ink.blobs[i], size)
         }
