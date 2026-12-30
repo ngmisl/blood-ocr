@@ -213,3 +213,31 @@ test "the digit reader is there, and an empty line has no number" {
     let broken = try { load_digits([1, 2, 3])?; false } catch { _ => true }
     assert broken
 }
+
+fn line_of(words: Vec<str>, sure: f64) -> Option<Piece> {
+    let all: Vec<Token> = []
+    for w in words { all.push(Token { text: w.clone(), sure, known: true, x0: 0.0, x1: 9.0 }) }
+    .Some(Piece { words: all, x0: 0.0, x1: 99.0, base: 0.0, size: 20.0, right: false })
+}
+
+test "two rules that look like an Arabic word don't make an English page Arabic" {
+    let page: Vec<Option<Piece>> = []
+    for _ in 0..40 { page.push(line_of(["turn", "to", "yoga", "or", "walk"], 95.0)) }
+    page.push(line_of(["الا"], 90.0))
+    page.push(line_of(["الا"], 86.0))
+    assert has_arabic(page) && has_only_specks_of_arabic(page)
+    // A paragraph of Arabic on such a page is no speck.
+    for _ in 0..3 { page.push(line_of(["وصلت", "الشحنة", "يوم"], 92.0)) }
+    assert !has_only_specks_of_arabic(page)
+}
+
+fn maybe_two(sure: f64, lead: f64) -> Seen {
+    let g = Guess { says: says_of("٢"), sure, amount: false, points: (0.0, 0.0, 0.0) }
+    Seen { lo: 0.0, hi: 9.0, left: 0.0, right: 9.0, arabic: g.clone(), western: g, lead }
+}
+
+test "a Latin word gives way only to a clear number" {
+    // `or` on an English page, and `rv`, which was ٢٧.
+    assert only_clear([maybe_two(0.24, 0.1), maybe_two(0.43, 3.0), maybe_two(0.01, 9.8)]).is_empty()
+    assert only_clear([maybe_two(0.89, 9.4)]).len() == 1
+}

@@ -96,6 +96,9 @@ test "a receipt in Arabic digits" { provide { std.sys.SystemFs, std.tasks.PoolTa
 const FORM: str = "طلب توصيل\nطريقة الدفع عند الاستلام:\n□ نقدا داخل المتجر\n□ بطاقة مصرفية\nعدد الصناديق ١٤ والوزن ٢٣ كيلوغراما\n□ أوافق على شروط التوصيل\n"
 test "a form with boxes to tick" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("form.png")?.replace("[?]", ""); assert t == FORM } }
 
+const MIXED: str = "Come to the yoga class at 7:45 or stay in Room 12 with Dr. Miller.\nتبدأ المحاضرة في الساعة ٩:٣٠ وتنتهي قبل الظهر.\nPrices rose by 38% in 6 months, too much for a small shop.\nوصلت الشحنة يوم ٢٤ مارس ٢٠٢٦ وفيها ٥٧٨ صندوقا.\n"
+test "English and Arabic on one page, each with its own digits" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("mixed.png")?.replace("[?]", "").replace("\n\n", "\n"); assert t == MIXED } }
+
 test "English and Arabic on one page" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let t = text_of("both.png")?

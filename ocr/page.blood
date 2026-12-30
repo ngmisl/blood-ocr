@@ -209,7 +209,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
         for k in 0..again.len() { found[again[k]] = new[k].piece.clone(); read[again[k]] = new[k].clone() }
     }
-    if r.digits is .Some(d) { if has_arabic(found) {
+    if r.digits is .Some(d) { if has_arabic(found) && !has_only_specks_of_arabic(found) {
         // Only now is it known that a dot can be a zero, and that a number may go on behind it.
         let old = std.mem.replace(mut page.strips, find_strips(page.ink, page.g, page.look, true))
         let (kept, fresh): (Vec<Option<u64>>, Vec<u64>) = ([], [])
@@ -221,15 +221,18 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         found = []
         ids = []
         for i in 0..read.len() { found.push(read[i].piece.clone()); ids.push(i) }
+        let latin: Vec<bool> = []
+        for x in read { latin.push(surely_latin(r, x.parts)) }
         let seen = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Vec<Seen> { look_for_numbers(d, page, i) })
-        let lead = lead_of(seen)
         // Without its empty boxes a line is read once more.
         let boxes: Vec<(u64, u64)> = []
         for b in boxes_on(page.ink, page.strips) { if !in_a_number(page.ink.blobs[b.0], seen[b.1]) { boxes.push(b) } }
+        for i in ids { if latin[i] { seen[i] = only_clear(seen[i]) } }
+        let lead = lead_of(seen)
         if !boxes.is_empty() {
             let again: Vec<u64> = []
             for b in boxes { paint_over(mut page.ink, b.0); if !again.contains(b.1) { again.push(b.1) } }
-            let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> (Reading, Vec<Seen>) { (read_strip(r, page, i, first, false), look_for_numbers(d, page, i)) })
+            let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> (Reading, Vec<Seen>) { (read_strip(r, page, i, first, false), if latin[i] { only_clear(look_for_numbers(d, page, i)) } else { look_for_numbers(d, page, i) }) })
             for k in 0..again.len() { read[again[k]] = new[k].0.clone(); seen[again[k]] = new[k].1.clone() }
         }
         same_points(mut seen, lead)
@@ -291,6 +294,32 @@ priv fn has_arabic(found: [Option<Piece>]) -> bool {
     } } }
     n >= 2
 }
+
+/// On a page full of English, a rule or a stain can look like an Arabic word, and be read surely.
+priv fn has_only_specks_of_arabic(found: [Option<Piece>]) -> bool {
+    let (arabic, latin) = (0u64, 0u64)
+    for f in found { if f is .Some(p) { for t in p.words {
+        if t.sure < WEAK { continue }
+        for c in t.text.chars() { if c >= 0x621 && c <= 0x64a { arabic += 1 } else if (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) { latin += 1 } }
+    } } }
+    arabic * 30 < latin
+}
+
+/// A line with Latin words that are really there, and hardly any Arabic.
+priv fn surely_latin(r: Reader, parts: [Part]) -> bool {
+    let (latin, arabic) = (0u64, 0u64)
+    for t in parts { for l in t.word.letters {
+        match r.models[t.model].letters[l.to_u64()].turn {
+            .Left => { if t.word.sure >= SURELY_LATIN && t.word.letters.len() >= 2 { latin += 1 } },
+            .Right => { arabic += 1 },
+            _ => {},
+        }
+    } }
+    latin >= 3 && latin > 2 * arabic
+}
+
+/// Two letters or more, read as surely as Latin words are that are really there.
+priv fn latin_word(r: Reader, t: Part) -> bool { t.word.sure >= SURELY_LATIN && t.word.letters.len() >= 2 && has_left(r.models[t.model], t.word) && !has_right(r.models[t.model], t.word) && !has_digit(r.models[t.model], t.word) }
 
 priv fn weak_piece(f: Option<Piece>) -> bool {
     match f { .None => true, .Some(p) => { for t in p.words { if t.sure < WEAK { return true } }; false } }
@@ -702,6 +731,17 @@ priv fn votes_right(r: Reader, parts: [Part]) -> bool { from_right(sides_of(r, p
 priv fn order_of(r: Reader, parts: [Part], right: bool) -> Vec<(u64, bool)> { in_order(sides_of(r, parts), right) }
 priv fn letters_long(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
 
+/// To the digit reader, a Latin word can look like a number. In a line of such words only a clear number counts.
+priv fn only_clear(seen: [Seen]) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for x in seen { if clearly_arabic(x) { out.push(x.clone()) } }
+    out
+}
+
+/// By itself, without the rest of the page. `٣٨` reads as `YA` and `٢٧` as `rv`, and the English model is sure of it.
+/// But of real Latin words none came near this.
+priv fn clearly_arabic(x: Seen) -> bool { x.lead > 6.5 && x.arabic.sure >= 0.5 }
+
 priv fn look_for_numbers(d: Digits, p: Sheet, i: u64) -> Vec<Seen> {
     let s = p.strips.list[i]
     if in_picture(p, s) || (s.y1 - s.y0) > 6 * p.ink.size { return [] }
@@ -791,6 +831,7 @@ priv fn put_in(r: Reader, move parts: Vec<Part>, x: Seen, g: Guess, arabic: bool
         if mid > x.lo && mid < x.hi { here.push(t.clone()) } else { if mid <= x.lo { at = out.len() + 1 }; out.push(t.clone()) }
     }
     let new = Part { word: Word { letters: [], sure: 100.0 * sure, left: x.left, right: x.right, known: true }, model: 0, doubt: false, plain: false, says: g.says.clone() }
+    if arabic && !clearly_arabic(x) { for t in here { if latin_word(r, t) { return parts } } }
     if !better_number(r, here, g, arabic, sure, x.lead) { return parts }
     put_at(out, at, new)
 }
