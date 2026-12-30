@@ -7,9 +7,101 @@ pub struct Line {
     /// The weakest reading in the line, from 0 to 100.
     pub sure: f64,
     pub cells: u64,
+    pub x0: f64,
+    pub x1: f64,
     pub block: u64,
     pub y: f64,
     pub size: f64,
+}
+
+/// What the layout moves around: a piece, or a whole row of a table with rules.
+priv struct Bit {
+    cells: Vec<str>,
+    sure: f64,
+    letters: u64,
+    /// Above 0 if it is read from the right, below 0 if from the left, 0 for numbers.
+    votes: i64,
+    x0: f64,
+    x1: f64,
+    base: f64,
+    size: f64,
+}
+
+priv fn bit_of(p: Piece, mark: bool) -> Bit {
+    let text = ""
+    let (sure, letters, latin) = (100.0f64, 0u64, false)
+    for w in p.words {
+        if !text.is_empty() { text.push(" ") }
+        text.push(w.text)
+        if mark && w.sure < DOUBTFUL { text.push(MARK) }
+        sure = std.f64.min(sure, w.sure)
+        letters += w.text.len() + 1
+        for c in w.text.chars() { latin = latin || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+    }
+    let votes = if p.right { letters.to_i64() } else if latin { -letters.to_i64() } else { 0 }
+    Bit { cells: [text], sure, letters, votes, x0: p.x0, x1: p.x1, base: p.base, size: p.size }
+}
+
+/// Between two rules that both pass over all of it stands one row of a table, even if a cell has
+/// several lines.
+priv fn ruled_rows(move all: Vec<Bit>, rules: [Rule]) -> Vec<Bit> {
+    // Which rules a piece stands between, `rules.len()` for none.
+    let keys: Vec<(u64, u64)> = []
+    for b in all {
+        let (mid, x) = (b.base - 0.3 * b.size, (b.x0 + b.x1) / 2.0)
+        let (up, down) = (rules.len(), rules.len())
+        for k in 0..rules.len() {
+            if x < rules[k].x0 || x > rules[k].x1 { continue }
+            if rules[k].y < mid { if up == rules.len() || rules[k].y > rules[up].y { up = k } }
+            else if down == rules.len() || rules[k].y < rules[down].y { down = k }
+        }
+        keys.push((up, down))
+    }
+    let done = Vec.filled(all.len(), false)
+    let bands: Vec<Vec<Vec<u64>>> = []
+    for i in 0..all.len() {
+        if done[i] || keys[i].0 == rules.len() || keys[i].1 == rules.len() { continue }
+        let ids: Vec<u64> = []
+        for k in i..all.len() { if keys[k] == keys[i] { ids.push(k); done[k] = true } }
+        ids.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].x0, all[b].x0) }
+        // Lines above each other are one cell.
+        let columns: Vec<Vec<u64>> = []
+        let end = -1.0f64
+        for k in ids {
+            if columns.is_empty() || all[k].x0 >= end { columns.push([k]) } else { let n = columns.len() - 1; columns[n].push(k) }
+            end = std.f64.max(end, all[k].x1)
+        }
+        if columns.len() > 1 { bands.push(columns) }
+    }
+    let used = Vec.filled(all.len(), false)
+    let out: Vec<Bit> = []
+    for band in bands {
+        let deep: u64 = 0
+        for c in band { deep = std.num.max(deep, c.len()) }
+        // Two columns of an article between two rules are no row.
+        if deep > 3 && bands.len() < 3 { continue }
+        let row = Bit { cells: [], sure: 100.0, letters: 0, votes: 0, x0: 1.0e9, x1: 0.0, base: 0.0, size: 0.0 }
+        for c in band {
+            let ids: Vec<u64> = []
+            for i in c { ids.push(i) }
+            ids.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].base, all[b].base) }
+            let text = ""
+            for i in ids {
+                used[i] = true
+                if !text.is_empty() { text.push(" ") }
+                text.push(all[i].cells[0])
+                row = Bit {
+                    sure: std.f64.min(row.sure, all[i].sure), letters: row.letters + all[i].letters, votes: row.votes + all[i].votes,
+                    x0: std.f64.min(row.x0, all[i].x0), x1: std.f64.max(row.x1, all[i].x1),
+                    base: std.f64.max(row.base, all[i].base), size: std.f64.max(row.size, all[i].size), ..row
+                }
+            }
+            row.cells.push(text)
+        }
+        out.push(row)
+    }
+    for i in 0..all.len() { if !used[i] { out.push(all[i].clone()) } }
+    out
 }
 
 /// A gap this wide, in letter sizes, parts two cells of a table. Half of it does if the line above
@@ -23,9 +115,27 @@ pub const MARK: str = "[?]"
 pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
     let out: Vec<Line> = []
     let ids: Vec<u64> = []
-    for i in 0..p.pieces.len() { ids.push(i) }
-    let block: u64 = 0
-    read_region(p.pieces, ids, 0, mark, mut block, mut out)
+    let first: Vec<Bit> = []
+    for x in p.pieces { first.push(bit_of(x, mark)) }
+    let all = ruled_rows(first, p.rules)
+    for i in 0..all.len() { ids.push(i) }
+    let rows: Vec<Row> = []
+    let columns = cut_columns(all, ids, 0, mut rows)
+    if columns {
+        let order = reading_order(rows, votes_of(all, ids) > 0)
+        let next: Vec<Row> = []
+        for k in order { next.push(rows[k].clone()) }
+        rows = next
+    }
+    // Rows of one block stand below each other.
+    let blocks: Vec<Vec<Row>> = []
+    for n in 0..rows.len() {
+        let on = n > 0 && rows[n].y > rows[n - 1].y && (!columns || share_column(rows[n - 1], rows[n]))
+        if !on { blocks.push([]) }
+        let b = blocks.len() - 1
+        blocks[b].push(rows[n].clone())
+    }
+    for b in 0..blocks.len() { read_rows(all, blocks[b].view_of(), b, mut out) }
     out
 }
 
@@ -45,7 +155,9 @@ pub fn page_text(p: Page, mark: bool) -> str {
 
 priv fn parted(a: Line, b: Line) -> bool {
     let large = std.f64.max(a.size, b.size)
-    a.block != b.block || b.y - a.y > 1.9 * large || (std.f64.abs(a.size - b.size) > 0.35 * large && a.cells + b.cells == 2)
+    // Rows of a table have more room between them.
+    let step = if a.cells > 1 && b.cells > 1 { 5.0 } else { 1.9 }
+    a.block != b.block || b.y - a.y > step * large || (std.f64.abs(a.size - b.size) > 0.35 * large && a.cells + b.cells == 2)
 }
 
 /// Pieces that share a line, from left to right.
@@ -53,7 +165,7 @@ priv struct Row { y: f64, size: f64, x0: f64, x1: f64, ids: Vec<u64> }
 
 priv fn by_number(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
 
-priv fn make_rows(all: [Piece], ids: [u64]) -> Vec<Row> {
+priv fn make_rows(all: [Bit], ids: [u64]) -> Vec<Row> {
     let sorted: Vec<u64> = []
     for i in ids { sorted.push(i) }
     sorted.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].base, all[b].base) }
@@ -78,7 +190,7 @@ priv fn make_rows(all: [Piece], ids: [u64]) -> Vec<Row> {
 priv struct Gutter { lo: f64, hi: f64, top: u64, end: u64, weight: u64 }
 
 /// What the row leaves free of the strip, if that is still wide enough.
-priv fn keep_free(all: [Piece], r: Row, strip: (f64, f64), least: f64) -> Option<(f64, f64)> {
+priv fn keep_free(all: [Bit], r: Row, strip: (f64, f64), least: f64) -> Option<(f64, f64)> {
     let (lo, hi) = strip
     for i in r.ids {
         let (a, b) = (all[i].x0, all[i].x1)
@@ -88,7 +200,7 @@ priv fn keep_free(all: [Piece], r: Row, strip: (f64, f64), least: f64) -> Option
     if hi - lo >= least { .Some((lo, hi)) } else { .None }
 }
 
-priv fn find_gutter(all: [Piece], rows: [Row]) -> Option<Gutter> {
+priv fn find_gutter(all: [Bit], rows: [Row]) -> Option<Gutter> {
     if rows.len() < 3 { return .None }
     let best: Option<Gutter> = .None
     let tried: Vec<Gutter> = []
@@ -123,19 +235,17 @@ priv fn find_gutter(all: [Piece], rows: [Row]) -> Option<Gutter> {
     best
 }
 
-priv fn letters_in(p: Piece) -> u64 { let n: u64 = 0; for w in p.words { n += w.text.len() + 1 }; n }
-
 /// Is it a gutter between columns of text, or a gap inside a table? Weight 0 for the latter.
 /// Columns of text fill most of their width, tables do not.
-priv fn weigh(all: [Piece], rows: [Row], g: Gutter) -> Gutter {
+priv fn weigh(all: [Bit], rows: [Row], g: Gutter) -> Gutter {
     let (both, left_only, right_only, left, right, left_rows, right_rows) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let (left_ink, right_ink, left_edge, right_edge) = (0.0f64, 0.0f64, g.lo, g.hi)
     for r in g.top..g.end {
         let (l, k) = (0u64, 0u64)
         for i in rows[r].ids {
             let wide = all[i].x1 - all[i].x0
-            if all[i].x1 <= g.lo + 0.01 { l += letters_in(all[i]); left_ink += wide; left_edge = std.f64.min(left_edge, all[i].x0) }
-            else { k += letters_in(all[i]); right_ink += wide; right_edge = std.f64.max(right_edge, all[i].x1) }
+            if all[i].x1 <= g.lo + 0.01 { l += all[i].letters; left_ink += wide; left_edge = std.f64.min(left_edge, all[i].x0) }
+            else { k += all[i].letters; right_ink += wide; right_edge = std.f64.max(right_edge, all[i].x1) }
         }
         left += l
         right += k
@@ -154,44 +264,92 @@ priv fn weigh(all: [Piece], rows: [Row], g: Gutter) -> Gutter {
 
 priv fn id_list() -> Vec<u64> { [] }
 
-priv fn read_region(all: [Piece], ids: [u64], deep: u64, mark: bool, mut block: u64, mut out: Vec<Line>) {
-    if ids.is_empty() { return }
+/// Makes rows, none of which reaches over a gutter. Are there any?
+priv fn cut_columns(all: [Bit], ids: [u64], deep: u64, mut out: Vec<Row>) -> bool {
+    if ids.is_empty() { return false }
     let rows = make_rows(all, ids)
-    if deep < 24 {
-        if find_gutter(all, rows.view_of()) is .Some(g) {
+    let found = if deep < 24 { find_gutter(all, rows.view_of()) } else { Option<Gutter>.None }
+    match found {
+        .None => { for r in rows { out.push(r.clone()) }; false },
+        .Some(g) => {
             let (above, left, right, below) = (id_list(), id_list(), id_list(), id_list())
-            let back: u64 = 0
-            for r in 0..rows.len() {
-                for i in rows[r].ids {
-                    if r < g.top { above.push(i) } else if r >= g.end { below.push(i) }
-                    else {
-                        if all[i].right { back += 1 }
-                        if all[i].x1 <= g.lo + 0.01 { left.push(i) } else { right.push(i) }
-                    }
-                }
+            for r in 0..rows.len() { for i in rows[r].ids {
+                if r < g.top { above.push(i) } else if r >= g.end { below.push(i) } else if all[i].x1 <= g.lo + 0.01 { left.push(i) } else { right.push(i) }
+            } }
+            for part in [above, left, right, below] { let _ = cut_columns(all, part, deep + 1, mut out) }
+            true
+        },
+    }
+}
+
+priv fn share_column(a: Row, b: Row) -> bool { std.f64.min(a.x1, b.x1) - std.f64.max(a.x0, b.x0) > 0.7 * std.f64.min(a.size, b.size) }
+
+/// Which row is read after which, by the rules of Breuel: a row comes before the ones below it in its
+/// column, and before the ones in the columns beside it, unless a row that spans both stands between them.
+priv fn reading_order(rows: [Row], from_right: bool) -> Vec<u64> {
+    let n = rows.len()
+    let first = Vec.filled(n * n, false)
+    let waits = Vec.filled(n, 0u64)
+    for a in 0..n { for b in 0..n {
+        if a == b { continue }
+        let before = false
+        if share_column(rows[a], rows[b]) { before = rows[a].y < rows[b].y }
+        else {
+            let beside = if from_right { rows[a].x0 >= rows[b].x0 } else { rows[a].x0 < rows[b].x0 }
+            if beside {
+                before = true
+                let (lo, hi) = (std.f64.min(rows[a].y, rows[b].y), std.f64.max(rows[a].y, rows[b].y))
+                for c in rows { if c.y > lo && c.y < hi && share_column(c, rows[a]) && share_column(c, rows[b]) { before = false; break } }
             }
-            // Arabic pages begin with the column on the right.
-            if 2 * back > left.len() + right.len() { std.mem.swap(mut left, mut right) }
-            for part in [above, left, right, below] {
-                read_region(all, part, deep + 1, mark, mut block, mut out)
-                block += 1
-            }
-            return
+        }
+        if before { first[a * n + b] = true; waits[b] += 1 }
+    } }
+    let out: Vec<u64> = []
+    let done = Vec.filled(n, false)
+    while out.len() < n {
+        let best: Option<u64> = .None
+        for k in 0..n {
+            if done[k] { continue }
+            let b = best ?? n
+            if b == n { best = .Some(k); continue }
+            // The one that nothing has to come before, if there is one. Of several: the next one in the
+            // same column, or else the one on top.
+            if waits[k] != waits[b] { if waits[k] < waits[b] { best = .Some(k) }; continue }
+            let (here, there) = if out.is_empty() { (false, false) } else { let l = out[out.len() - 1]; (share_column(rows[l], rows[k]), share_column(rows[l], rows[b])) }
+            if here != there { if here { best = .Some(k) }; continue }
+            if rows[k].y < rows[b].y { best = .Some(k) }
+        }
+        if best is .Some(k) {
+            done[k] = true
+            out.push(k)
+            for b in 0..n { if first[k * n + b] && !done[b] { waits[b] -= 1 } }
         }
     }
+    out
+}
+
+priv fn read_rows(all: [Bit], rows: [Row], block: u64, mut out: Vec<Line>) {
+    let whole: i64 = 0
+    for r in rows { whole += votes_of(all, r.ids) }
     for n in 0..rows.len() {
+        // Rows of a table run the same way, also those that hold only numbers.
+        let own = votes_of(all, rows[n].ids)
+        let table = rows[n].ids.len() > 1 || all[rows[n].ids[0]].cells.len() > 1
+        let right = if table || own == 0 { whole > 0 } else { own > 0 }
         let near: Vec<Gap> = []
         if n > 0 { gaps(all, rows[n - 1], mut near) }
         if n + 1 < rows.len() { gaps(all, rows[n + 1], mut near) }
-        out.push(make_line(all, rows[n], block, near.view_of(), mark))
+        out.push(make_line(all, rows[n], block, near.view_of(), right))
     }
 }
+
+priv fn votes_of(all: [Bit], ids: [u64]) -> i64 { let sum: i64 = 0; for i in ids { sum += all[i].votes }; sum }
 
 /// A gap in a line that may part cells, and where the piece after it ends.
 @derive(Copy)
 priv struct Gap { lo: f64, hi: f64, end: f64 }
 
-priv fn gaps(all: [Piece], r: Row, mut out: Vec<Gap>) {
+priv fn gaps(all: [Bit], r: Row, mut out: Vec<Gap>) {
     let end: Option<f64> = .None
     for i in r.ids {
         if end is .Some(e) { if all[i].x0 - e >= 0.5 * CELL_GAP * r.size { out.push(Gap { lo: e, hi: all[i].x0, end: all[i].x1 }) } }
@@ -199,26 +357,27 @@ priv fn gaps(all: [Piece], r: Row, mut out: Vec<Gap>) {
     }
 }
 
-priv fn make_line(all: [Piece], r: Row, block: u64, near: [Gap], mark: bool) -> Line {
+priv fn make_line(all: [Bit], r: Row, block: u64, near: [Gap], right: bool) -> Line {
     let cells: Vec<str> = []
     let sure: f64 = 100.0
-    let (back, letters) = (0u64, 0u64)
-    for i in r.ids { let l = letters_in(all[i]); letters += l; if all[i].right { back += l } }
-    let right = 2 * back > letters
     let last: Option<u64> = .None
+    // Words that fill the line are text with wide blanks, no cells.
+    let ink: f64 = 0.0
+    for i in r.ids { ink += all[i].x1 - all[i].x0 }
+    let wordy = ink >= 0.75 * (r.x1 - r.x0)
     for i in r.ids {
-        let text = ""
-        for w in all[i].words {
-            if !text.is_empty() { text.push(" ") }
-            text.push(w.text)
-            if mark && w.sure < DOUBTFUL { text.push(MARK) }
-            sure = std.f64.min(sure, w.sure)
+        sure = std.f64.min(sure, all[i].sure)
+        if all[i].cells.len() > 1 {
+            for c in all[i].cells { cells.push(c.clone()) }
+            last = .Some(i)
+            continue
         }
+        let text = all[i].cells[0].clone()
         let cell = true
         if last is .Some(k) {
             let gap = all[i].x0 - all[k].x1
             cell = gap >= CELL_GAP * r.size
-            if !cell && gap >= 0.5 * CELL_GAP * r.size {
+            if !cell && !wordy && gap >= 0.5 * CELL_GAP * r.size {
                 for g in near {
                     // Only if the two cells also stand flush, on the left or on the right.
                     let flush = std.f64.min(std.f64.abs(g.hi - all[i].x0), std.f64.abs(g.end - all[i].x1)) < 0.5 * r.size
@@ -231,5 +390,5 @@ priv fn make_line(all: [Piece], r: Row, block: u64, near: [Gap], mark: bool) -> 
     }
     if right { cells.reverse() }
     let text = std.text.join(cells, " | ")
-    Line { text, sure, cells: cells.len(), block, y: r.y, size: r.size }
+    Line { text, sure, cells: cells.len(), x0: r.x0, x1: r.x1, block, y: r.y, size: r.size }
 }

@@ -9,6 +9,65 @@ priv struct Strip {
     /// Where most letters stand.
     base: i64,
     letters: u64,
+    /// How the line runs down to the right and how it sags, where the paper wasn't flat. The heights
+    /// above are those in the middle.
+    mid: f64, tilt: f64, sag: f64,
+    /// It is part of a picture.
+    pic: bool = false,
+}
+
+/// By how much the line lies lower at `x` than in its middle.
+priv fn drop_at(s: Strip, x: f64) -> f64 { let d = x - s.mid; d * s.tilt + d * d * s.sag }
+
+priv fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() { return 0.0 }
+    v.sort_by { (a: f64, b: f64) -> Ordering => by_number(a, b) }
+    v[v.len() / 2]
+}
+
+/// Fits a line, slightly bent, to the feet of the letters: middle, tilt, sag.
+priv fn bend_of(feet: [(f64, f64)], size: f64) -> (f64, f64, f64) {
+    let (lo, hi) = (1.0e9f64, 0.0f64)
+    for (x, _) in feet { lo = std.f64.min(lo, x); hi = std.f64.max(hi, x) }
+    let (mid, half) = ((lo + hi) / 2.0, (hi - lo) / 2.0)
+    let flat = (mid, 0.0f64, 0.0f64)
+    if feet.len() < 8 || half < 3.0 * size { return flat }
+    let slopes: Vec<f64> = []
+    let step = feet.len() / 60 + 1
+    for i in 0..feet.len() { for k in i + 1..feet.len() {
+        if (k - i) % step != 0 { continue }
+        let d = feet[k].0 - feet[i].0
+        if std.f64.abs(d) > half / 2.0 { slopes.push((feet[k].1 - feet[i].1) / d) }
+    } }
+    let tilt = median(mut slopes)
+    let (rest, plain): (Vec<f64>, Vec<f64>) = ([], [])
+    for (x, y) in feet { rest.push(y - tilt * (x - mid)); plain.push(y) }
+    let (level, plain_level) = (median(mut rest.clone()), median(mut plain.clone()))
+    // Least squares over the letters that stand on the line: level, more tilt, sag.
+    let (n, s1, s2, s3, s4, t0, t1, t2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..feet.len() {
+        let y = rest[i] - level
+        if std.f64.abs(y) > 0.3 * size { continue }
+        let u = (feet[i].0 - mid) / half
+        n += 1.0; s1 += u; s2 += u * u; s3 += u * u * u; s4 += u * u * u * u
+        t0 += y; t1 += y * u; t2 += y * u * u
+    }
+    let (more, sag) = (0.0f64, 0.0f64)
+    let det = n * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2)
+    if n >= 12.0 && det > 0.01 {
+        more = (n * (t1 * s4 - s3 * t2) - t0 * (s1 * s4 - s3 * s2) + s2 * (s1 * t2 - t1 * s2)) / det
+        sag = (n * (s2 * t2 - t1 * s3) - s1 * (s1 * t2 - t1 * s2) + t0 * (s1 * s3 - s2 * s2)) / det
+    }
+    let bent = Strip { x0: 0, x1: 0, y0: 0, y1: 0, base: 0, letters: 0, mid, tilt: tilt + more / half, sag: sag / (half * half) }
+    let reach = std.f64.max(std.f64.abs(drop_at(bent, lo)), std.f64.abs(drop_at(bent, hi)))
+    if reach < std.f64.max(1.5, size / 10.0) || reach > half / 6.0 { return flat }
+    // Only if the letters stand clearly better on it.
+    let (after, before): (Vec<f64>, Vec<f64>) = ([], [])
+    for (x, y) in feet { after.push(y - drop_at(bent, x)); before.push(std.f64.abs(y - plain_level)) }
+    let now = median(mut after.clone())
+    for i in 0..after.len() { after[i] = std.f64.abs(after[i] - now) }
+    if median(mut after) > 0.7 * median(mut before) { return flat }
+    (mid, bent.tilt, bent.sag)
 }
 
 priv struct Strips { list: Vec<Strip>, of_blob: Vec<u32> }
@@ -19,7 +78,7 @@ priv fn meet(a0: i64, a1: i64, b0: i64, b1: i64) -> i64 { std.num.min(a1, b1) - 
 
 priv fn is_letter(b: Blob, size: i64) -> bool {
     let (w, h) = (wide(b), high(b))
-    h * 10 >= size * 4 && h <= 6 * size && w <= 40 * h && !(w > 6 * h && h * 3 < size)
+    h * 10 >= size * 4 && h <= 6 * size && w <= 40 * h && !(w > 6 * h && h * 3 < size) && !(h * 2 > 5 * size && w * 8 < h)
 }
 
 /// The widest blank between two words, in tenths of the size.
@@ -27,8 +86,56 @@ priv const GAP: i64 = 16
 
 priv fn rule_between(ink: Ink, x0: i64, x1: i64, y: i64) -> bool {
     let row = y.to_u64() * ink.w
-    for x in x0..std.num.max(x0, x1) { if ink.on[row + x.to_u64()] == 2 { return true } }
+    for x in x0..std.num.max(x0, x1) { if ink.on[row + x.to_u64()] > 1 { return true } }
     false
+}
+
+/// Where letters are, in cells of a sixth of their height.
+priv struct Cells { c: i64, w: i64, h: i64, on: Vec<u8>, size: i64 }
+
+priv fn cells_of(ink: Ink) -> Cells {
+    let c = std.num.max(2, ink.size / 6)
+    let (w, h) = (ink.w.to_i64() / c + 1, ink.h.to_i64() / c + 1)
+    let on = Vec.filled((w * h).to_u64(), 0u8)
+    let is = Vec.filled(ink.blobs.len(), false)
+    // Points count as well: the one in 9.50 stands between digits.
+    for i in 0..is.len() { is[i] = !ink.pic[i] && std.num.max(high(ink.blobs[i]), wide(ink.blobs[i])) * 8 >= ink.size }
+    for y in 0..ink.h { for k in ink.rows[y]..ink.rows[y + 1] {
+        let r = ink.runs[k]
+        if !is[r.blob.to_u64()] { continue }
+        for x in r.x0.to_i64() / c..(r.x1.to_i64() - 1) / c + 1 { on[(y.to_i64() / c * w + x).to_u64()] = 1 }
+    } }
+    Cells { c, w, h, on, size: ink.size }
+}
+
+/// Is the blank between `x0` and `x1` part of a strip without letters between two columns? Then the
+/// lines above and below leave it free as well, and have letters on both sides of it.
+priv fn gutter(g: Cells, x0: i64, x1: i64, y: i64) -> bool {
+    if (x1 - x0) * 10 < 9 * g.size { return false }
+    let least = std.num.max(3, (g.size * 8 / 10 + g.c - 1) / g.c)
+    let reach = 3 * g.size / g.c
+    let both: i64 = 0
+    for way in [-1i64, 1] {
+        let (l, r) = ((x0 + g.c - 1) / g.c, x1 / g.c)
+        let (row, blank) = (y / g.c + if way > 0 { 0 } else { -1 }, 0i64)
+        while row >= 0 && row < g.h && blank * g.c < 5 * g.size {
+            // The widest free part of what is left of the strip.
+            let (best, end, run) = (0i64, l, 0i64)
+            for x in l..r {
+                if g.on[(row * g.w + x).to_u64()] == 0 { run += 1; if run > best { best = run; end = x + 1 } } else { run = 0 }
+            }
+            if best < least { break }
+            l = end - best
+            r = end
+            let (left, right) = (false, false)
+            for x in std.num.max(0, l - reach)..l { left = left || g.on[(row * g.w + x).to_u64()] != 0 }
+            for x in r..std.num.min(g.w, r + reach) { right = right || g.on[(row * g.w + x).to_u64()] != 0 }
+            if left && right { both += 1 }
+            if left || right { blank = 0 } else { blank += 1 }
+            row += way
+        }
+    }
+    both * g.c >= 6 * g.size
 }
 
 priv fn find_strips(ink: Ink) -> Strips {
@@ -41,6 +148,8 @@ priv fn find_strips(ink: Ink) -> Strips {
     ids.sort_by { (a: u32, b: u32) -> Ordering => ink.blobs[a.to_u64()].x0.cmp(ink.blobs[b.to_u64()].x0) }
     let up: Vec<u32> = []
     for i in 0..n { up.push(i.to_u32()) }
+    let grid = cells_of(ink)
+    let drop = drop_caps(ink, ids)
     // Letters side by side belong together. A gap somewhat wider than a letter is high is still a blank
     // between words, unless a rule stands in it.
     for i in 0..ids.len() {
@@ -53,26 +162,47 @@ priv fn find_strips(ink: Ink) -> Strips {
             j += 1
             if (b.x0 - a.x1) * 10 > far { continue }
             let (small, large) = (std.num.min(high(a), high(b)), std.num.max(high(a), high(b)))
-            if large > 4 * small || meet(a.y0, a.y1, b.y0, b.y1) * 10 < 4 * small { continue }
+            if drop[i] || drop[j - 1] || ink.pic[ids[i].to_u64()] != ink.pic[ids[j - 1].to_u64()] || large > 4 * small || meet(a.y0, a.y1, b.y0, b.y1) * 10 < 4 * small { continue }
             let (p, q) = (top_of(mut up, ids[i]), top_of(mut up, ids[j - 1]))
-            if p != q && !rule_between(ink, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) { up[q.to_u64()] = p }
+            if p != q && !gutter(grid, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) && !rule_between(ink, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) { up[q.to_u64()] = p }
         }
     }
     let list: Vec<Strip> = []
     for i in ids {
         let t = top_of(mut up, i).to_u64()
-        if of_blob[t] == NO_STRIP { of_blob[t] = list.len().to_u32(); list.push(Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: 0 }) }
+        if of_blob[t] == NO_STRIP { of_blob[t] = list.len().to_u32(); list.push(Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: 0, mid: 0.0, tilt: 0.0, sag: 0.0 }) }
         of_blob[i.to_u64()] = of_blob[t]
     }
     let groups: Vec<Vec<u32>> = []
     for _ in list { groups.push([]) }
     for i in ids { groups[of_blob[i.to_u64()].to_u64()].push(i) }
     for s in 0..list.len() { list[s] = measure(ink, groups[s]) }
-    join_strips(mut list, mut groups, ink)
+    join_strips(mut list, mut groups, ink, grid)
     for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
     add_dots(ink, mut list, mut of_blob)
     give_room(mut list, size)
     Strips { list, of_blob }
+}
+
+/// Which of the letters are as high as several lines beside them, as the first one of a chapter.
+priv fn drop_caps(ink: Ink, ids: [u32]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..ids.len() {
+        let a = ink.blobs[ids[i].to_u64()]
+        out.push(false)
+        if high(a) * 10 < 18 * ink.size { continue }
+        // Of the letters close by, the highest foot and the lowest top.
+        let (foot, top) = (std.i64.MAX, 0i64)
+        for k in i + 1..ids.len() {
+            let b = ink.blobs[ids[k].to_u64()]
+            if b.x0 - a.x1 > 2 * ink.size { break }
+            if b.x0 < a.x1 || high(b) * 10 < 6 * ink.size || high(b) * 18 > high(a) * 10 || meet(a.y0, a.y1, b.y0, b.y1) * 2 < high(b) { continue }
+            foot = std.num.min(foot, b.y1)
+            top = std.num.max(top, b.y0)
+        }
+        out[i] = top >= foot
+    }
+    out
 }
 
 priv fn measure(ink: Ink, ids: [u32]) -> Strip {
@@ -81,24 +211,36 @@ priv fn measure(ink: Ink, ids: [u32]) -> Strip {
     highs.sort()
     // A blob much higher than the rest is a bracket, or two lines that touch.
     let usual = highs[highs.len() * 3 / 4]
-    let s = Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: ids.len() }
+    let s = Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: ids.len(), mid: 0.0, tilt: 0.0, sag: 0.0, pic: ink.pic[ids[0].to_u64()] }
+    let stand: Vec<(f64, f64)> = []
+    for i in ids { let b = ink.blobs[i.to_u64()]; if high(b) * 2 >= usual && high(b) * 10 <= 22 * usual { stand.push(((b.x0 + b.x1).to_f64() / 2.0, b.y1.to_f64())) } }
+    let (mid, tilt, sag) = bend_of(stand, usual.to_f64())
+    s.mid = mid
+    s.tilt = tilt
+    s.sag = sag
     let feet: Vec<i64> = []
     for i in ids {
         let b = ink.blobs[i.to_u64()]
         s.x0 = std.num.min(s.x0, b.x0)
         s.x1 = std.num.max(s.x1, b.x1)
         if high(b) * 10 > 22 * usual { continue }
-        s.y0 = std.num.min(s.y0, b.y0)
-        s.y1 = std.num.max(s.y1, b.y1)
-        feet.push(b.y1)
+        let d = drop_of(s, b)
+        s.y0 = std.num.min(s.y0, b.y0 - d)
+        s.y1 = std.num.max(s.y1, b.y1 - d)
+        feet.push(b.y1 - d)
     }
     feet.sort()
     s.base = feet[feet.len() / 2]
     s
 }
 
+priv fn drop_of(s: Strip, b: Blob) -> i64 { std.f64.round(drop_at(s, (b.x0 + b.x1).to_f64() / 2.0)).to_i64() }
+
+/// The heights of a strip as they are at `x`.
+priv fn seen_at(s: Strip, x: f64) -> Strip { let d = std.f64.round(drop_at(s, std.f64.min(std.f64.max(x, s.x0.to_f64()), s.x1.to_f64()))).to_i64(); Strip { y0: s.y0 + d, y1: s.y1 + d, base: s.base + d, ..s } }
+
 /// Pieces of one line that the letters alone didn't bring together.
-priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
+priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, grid: Cells) {
     let again = true
     while again {
         again = false
@@ -106,13 +248,20 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
         while a < list.len() {
             let b = a + 1
             while b < list.len() {
-                let (p, q) = (list[a], list[b])
+                // Where they meet.
+                let x = (std.num.min(list[a].x1, list[b].x1) + std.num.max(list[a].x0, list[b].x0)).to_f64() / 2.0
+                let (p, q) = (seen_at(list[a], x), seen_at(list[b], x))
                 let (hp, hq) = (p.y1 - p.y0, q.y1 - q.y0)
                 let gap = -meet(p.x0, p.x1, q.x0, q.x1)
-                let level = meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 6 * std.num.min(hp, hq) && std.num.max(hp, hq) <= 3 * std.num.min(hp, hq)
+                let level = meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 6 * std.num.min(hp, hq) && std.num.max(hp, hq) * 10 <= 22 * std.num.min(hp, hq)
                 // Dots and signs of Arabic letters, right above or below them.
-                let sign = std.num.min(hp, hq) * 10 < 6 * std.num.max(hp, hq) && gap * 3 < -ink.size && -meet(p.y0, p.y1, q.y0, q.y1) * 4 < std.num.max(hp, hq) && std.num.min(p.x1 - p.x0, q.x1 - q.x0) < 2 * ink.size && std.num.max(p.letters, q.letters) > 2
-                if sign || level && gap * 10 <= GAP * ink.size && !rule_between(ink, std.num.min(p.x1, q.x1), std.num.max(p.x0, q.x0), (std.num.max(p.y0, q.y0) + std.num.min(p.y1, q.y1)) / 2) {
+                let sign = std.num.min(hp, hq) * 10 < 6 * std.num.max(hp, hq) && gap * 5 < -ink.size && -meet(p.y0, p.y1, q.y0, q.y1) * 4 < std.num.max(hp, hq) && std.num.min(p.x1 - p.x0, q.x1 - q.x0) < 2 * ink.size && std.num.max(p.letters, q.letters) > 2
+                let inside = gap < 0 && meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 9 * std.num.min(hp, hq)
+                let y = (std.num.max(p.y0, q.y0) + std.num.min(p.y1, q.y1)) / 2
+                let (from, to) = (std.num.min(p.x1, q.x1), std.num.max(p.x0, q.x0))
+                // What grows much higher by it is no line.
+                let same = p.pic == q.pic && (std.num.max(p.y1, q.y1) - std.num.min(p.y0, q.y0)) * 10 <= 15 * std.num.max(hp, hq)
+                if same && (sign || inside || level && gap * 10 <= GAP * ink.size && !rule_between(ink, from, to, y) && !gutter(grid, from, to, y)) {
                     let more = std.mem.take(mut groups[b])
                     for i in more { groups[a].push(i) }
                     list[a] = measure(ink, groups[a])
@@ -141,7 +290,8 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
         if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
         for s in 0..first.len() {
-            let t = first[s]
+            if first[s].pic != ink.pic[i] { continue }
+            let t = seen_at(first[s], (b.x0 + b.x1).to_f64() / 2.0)
             let high = t.y1 - t.y0
             let side = std.num.max(0, -meet(b.x0, b.x1, t.x0, t.x1))
             let off = std.num.max(0, -meet(b.y0, b.y1, t.y0, t.y1))
@@ -153,12 +303,13 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
             let s = best.to_u64()
             // Dots and signs above and below Arabic letters need room, specks don't.
             let sign = std.num.max(wide(b), high(b)) * 6 >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
-            let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0), std.num.max(list[s].y1, b.y1)) } else { (list[s].y0, list[s].y1) }
+            let d = drop_of(list[s], b)
+            let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0 - d), std.num.max(list[s].y1, b.y1 - d)) } else { (list[s].y0, list[s].y1) }
             list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, ..list[s] }
-        } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) {
+        } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) && !ink.pic[i] {
             let mid = (b.y0 + b.y1) / 2
             of_blob[i] = list.len().to_u32()
-            list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1 })
+            list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1, mid: 0.0, tilt: 0.0, sag: 0.0 })
         }
     }
 }
@@ -166,8 +317,15 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
 /// Is it one of many dashes in a row, a dashed rule?
 priv fn in_dashes(ink: Ink, i: u64) -> bool {
     let a = ink.blobs[i]
-    for b in ink.blobs { if b.x0 != a.x0 && high(b) * 3 < ink.size && meet(a.y0, a.y1, b.y0, b.y1) > 0 && -meet(a.x0, a.x1, b.x0, b.x1) < 2 * wide(a) && wide(b) * 2 > wide(a) && wide(b) < 2 * wide(a) { return true } }
-    false
+    let (alike, thin) = (0u64, 0u64)
+    for b in ink.blobs {
+        if b.x0 == a.x0 || high(b) * 3 >= ink.size || meet(a.y0 - 1, a.y1 + 1, b.y0, b.y1) <= 0 { continue }
+        let far = -meet(a.x0, a.x1, b.x0, b.x1)
+        if far < 2 * wide(a) && wide(b) * 2 > wide(a) && wide(b) < 2 * wide(a) { alike += 1 }
+        if far < 4 * ink.size { thin += 1 }
+    }
+    // The date 2026-04-26 has two dashes as well.
+    alike > 1 || thin > 3
 }
 
 /// The network wants to see a line with the room for tall and for low letters, also where there are
@@ -201,9 +359,13 @@ priv fn scaled(n: i64, k: f64) -> i64 { std.f64.round(n.to_f64() * k).to_i64() }
 priv fn cut_out(g: Gray, ink: Ink, all: Strips, i: u64, room: (f64, f64)) -> (Gray, i64) {
     let s = all.list[i]
     let high = s.y1 - s.y0
+    // A bent line needs a higher cut, from which its columns are then moved into place.
+    let (rise, fall) = (0i64, 0i64)
+    let bent = s.tilt != 0.0 || s.sag != 0.0
+    if bent { for x in s.x0..s.x1 { let d = std.f64.floor(drop_at(s, x.to_f64())).to_i64(); rise = std.num.min(rise, d); fall = std.num.max(fall, d + 1) } }
     let side = std.num.max(1, high / 20)
-    let (x0, y0) = (std.num.max(0, s.x0 - side), std.num.max(0, s.y0 - scaled(high, room.0)))
-    let (x1, y1) = (std.num.min(g.w.to_i64(), s.x1 + side), std.num.min(g.h.to_i64(), s.y1 + scaled(high, room.1)))
+    let (x0, y0) = (std.num.max(0, s.x0 - side), std.num.max(0, s.y0 + rise - scaled(high, room.0)))
+    let (x1, y1) = (std.num.min(g.w.to_i64(), s.x1 + side), std.num.min(g.h.to_i64(), s.y1 + fall + scaled(high, room.1)))
     let (l, t, w, h) = (x0.to_u64(), y0.to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64())
     let out = Vec.with_capacity<u8>(w * h)
     let count = Vec.filled(256, 0u64)
@@ -241,5 +403,21 @@ priv fn cut_out(g: Gray, ink: Ink, all: Strips, i: u64, room: (f64, f64)) -> (Gr
             }
         }
     }
-    (Gray { w, h, px: out }, x0)
+    if !bent { return (Gray { w, h, px: out }, x0) }
+    let top = s.y0 - scaled(high, room.0)
+    let tall = (s.y1 + scaled(high, room.1) - top).to_u64()
+    let flat = Vec.filled(w * tall, p)
+    for x in 0..w {
+        let d = drop_at(s, (l + x).to_f64())
+        let whole = std.f64.floor(d)
+        let part = d - whole
+        for y in 0..tall {
+            let at = y.to_i64() + top + whole.to_i64() - y0
+            if at < 0 || at >= h.to_i64() { continue }
+            let a = out[at.to_u64() * w + x]
+            let b = if at + 1 < h.to_i64() { out[(at.to_u64() + 1) * w + x] } else { p }
+            flat[y * w + x] = std.f64.round(a.to_f64() * (1.0 - part) + b.to_f64() * part).to_u8()
+        }
+    }
+    (Gray { w, h: tall, px: flat }, x0)
 }

@@ -23,6 +23,10 @@ priv struct Ink {
     blobs: Vec<Blob>,
     /// How high letters usually are.
     size: i64,
+    /// The rules that run from left to right.
+    rules: Vec<Zone>,
+    /// Which blobs are part of a photo or a drawing.
+    pic: Vec<bool>,
 }
 
 /// Ink is clearly darker than its surroundings, so shadows on a photo don't matter.
@@ -113,20 +117,22 @@ priv fn collect(w: u64, h: u64, move on: Vec<u8>) -> Ink {
             blobs[i.to_u64()] = Blob { x0: std.num.min(b.x0, runs[k].x0.to_i64()), y0: b.y0, x1: std.num.max(b.x1, runs[k].x1.to_i64()), y1: y.to_i64() + 1, area: b.area + (runs[k].x1 - runs[k].x0).to_i64() }
         }
     }
-    let size = usual_size(blobs, h)
-    Ink { w, h, on, runs, rows, blobs, size }
+    let pic = Vec.filled(blobs.len(), false)
+    let size = usual_size(blobs, pic, h)
+    Ink { w, h, on, runs, rows, blobs, size, rules: [], pic }
 }
 
 priv const NO_BLOB: u32 = 0xFFFFFFFF
 
 /// The height of an ordinary letter: half of all ink is in blobs up to this height.
-priv fn usual_size(blobs: [Blob], h: u64) -> i64 {
+priv fn usual_size(blobs: [Blob], pic: [bool], h: u64) -> i64 {
     let most = std.num.max(40, h.to_i64() / 8)
     let count = Vec.filled(most.to_u64() + 1, 0i64)
     let all: i64 = 0
-    for b in blobs {
+    for i in 0..blobs.len() {
+        let b = blobs[i]
         let (w, t) = (wide(b), high(b))
-        if t < 5 || t > most || w > 12 * t || w < 2 || b.area * 12 < w * t { continue }
+        if pic[i] || t < 5 || t > most || w > 12 * t || w < 2 || b.area * 12 < w * t { continue }
         count[t.to_u64()] += b.area
         all += b.area
     }
@@ -138,14 +144,43 @@ priv fn usual_size(blobs: [Blob], h: u64) -> i64 {
 
 /// Marks the long thin rules of tables and forms, so that they don't tie the letters together.
 /// A rule may be rough: it may leave its row by one point and have small holes.
-priv fn mark_rules(mut on: Vec<u8>, w: u64, h: u64, size: i64) {
+/// Letters that reach through a rule below them, as the y in underlined words, stay whole.
+priv fn keep_crossings(mut on: Vec<u8>, w: u64, h: u64, most: u64) {
+    for y in 1..std.num.max(h, 2) - 1 { for x in 0..w {
+        if on[y * w + x] != 2 || on[(y - 1) * w + x] == 2 { continue }
+        let end = y
+        while end < h && end - y <= most && on[end * w + x] == 2 { end += 1 }
+        if end >= h || end - y > most { continue }
+        let (above, below) = (false, false)
+        // Slanted strokes come out a little to the side.
+        let reach = end - y
+        for k in std.num.max(x, reach) - reach..std.num.min(w, x + reach + 1) { above = above || on[(y - 1) * w + k] == 1; below = below || on[end * w + k] == 1 }
+        // A comma may end in the rule.
+        let deep: u64 = 0
+        while deep < 4 && y > deep && on[(y - 1 - deep) * w + x] == 1 { deep += 1 }
+        if above && below || deep == 4 { for v in y..end { on[v * w + x] = 1 } }
+    } }
+}
+
+priv fn mark_rules(mut on: Vec<u8>, w: u64, h: u64, size: i64) -> Vec<Zone> {
     let thin = (size / 3 + 2).to_u64()
-    mark_along(mut on, (w, h), (1, w), std.num.max(40, 8 * size).to_u64(), thin)
-    mark_along(mut on, (h, w), (w, 1), std.num.max(30, 3 * size).to_u64(), thin)
+    let found = mark_along(mut on, (w, h), (1, w), std.num.max(40, 8 * size).to_u64(), 0, thin)
+    keep_crossings(mut on, w, h, thin + 2)
+    let _ = mark_along(mut on, (h, w), (w, 1), std.num.max(30, 3 * size).to_u64(), 7 * size.to_u64(), thin)
+    // Pieces of one rule, side by side or on top of each other.
+    let rules: Vec<Zone> = []
+    for (v, from, end) in found {
+        let z = Zone { x0: from.to_i64(), y0: v.to_i64(), x1: end.to_i64(), y1: v.to_i64() + 1 }
+        let k: u64 = 0
+        while k < rules.len() && !(rules[k].y1 + 4 >= z.y0 && rules[k].x0 <= z.x1 + 3 * size && z.x0 <= rules[k].x1 + 3 * size) { k += 1 }
+        if k == rules.len() { rules.push(z) } else { rules[k] = Zone { x0: std.num.min(rules[k].x0, z.x0), y0: rules[k].y0, x1: std.num.max(rules[k].x1, z.x1), y1: z.y1 } }
+    }
+    rules
 }
 
 /// `long` points along the rule and `wide` across it; `go` and `side` say how far these are apart in `on`.
-priv fn mark_along(mut on: Vec<u8>, room: (u64, u64), steps: (u64, u64), far: u64, thin: u64) {
+priv fn mark_along(mut on: Vec<u8>, room: (u64, u64), steps: (u64, u64), far: u64, sure: u64, thin: u64) -> Vec<(u64, u64, u64)> {
+    let found: Vec<(u64, u64, u64)> = []
     let (long, wide) = room
     let (go, side) = steps
     for v in 1..wide - 1 {
@@ -162,13 +197,21 @@ priv fn mark_along(mut on: Vec<u8>, room: (u64, u64), steps: (u64, u64), far: u6
             }
             // Small letters that nearly touch have more holes between them.
             if end - from < far || inked * 100 < (end - from) * 95 { continue }
+            // A short one must begin or end at a rule across. Otherwise it may be the stem of a large letter.
+            if end - from < sure {
+                let held = false
+                for k in 0..5 { held = held || on[row + (from + k) * go] == 2 || on[row + (end - 1 - k) * go] == 2 || on[row + std.num.min(long - 1, end + k) * go] == 2 || on[row + (std.num.max(from, k) - k) * go] == 2 }
+                if !held { continue }
+            }
             // Thin at most places, so it is no large letter and no picture.
             let ok: u64 = 0
             for k in 1..16 { if thickness(on, row + (from + (end - from) * k / 16) * go, side, v, wide) <= thin { ok += 1 } }
             if ok < 12 { continue }
+            found.push((v, from, end))
             for n in from..end { for i in [row + n * go - side, row + n * go, row + n * go + side] { if on[i] != 0 { on[i] = 2 } } }
         }
     }
+    found
 }
 
 /// How thick the ink is at a point, across the rule.
@@ -215,15 +258,70 @@ priv fn areas_below(t: Tiles, share: u32) -> Ink {
 @derive(Copy)
 priv struct Zone { x0: i64, y0: i64, x1: i64, y1: i64 }
 
-/// Where pictures are: large areas without paper between the parts.
-priv fn find_pictures(g: Gray, size: i64) -> Vec<Zone> {
-    let out: Vec<Zone> = []
-    let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return out } }
-    let t = tiles.t.to_i64()
-    for a in areas_below(tiles, 85).blobs {
-        if wide(a) * t >= 4 * size && high(a) * t >= 4 * size && a.area * 10 >= 5 * wide(a) * high(a) { out.push(Zone { x0: a.x0 * t - size, y0: a.y0 * t - size, x1: a.x1 * t + size, y1: a.y1 * t + size }) }
+/// Tiles of photos and drawings: nowhere a gap as between lines of text.
+priv fn picture_tiles(tiles: Tiles, size: i64) -> Vec<u8> {
+    let (w, h) = (tiles.w, tiles.h)
+    let sum = Vec.filled((w + 1) * (h + 1), 0u32)
+    for y in 0..h {
+        let row: u32 = 0
+        for x in 0..w {
+            if tiles.mean[y * w + x] * 100 < tiles.paper[y * w + x] * 85 { row += 1 }
+            sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row
+        }
+    }
+    let n = (size * 23 / 10).to_u64() / tiles.t + 1
+    let out = Vec.filled(w * h, 0u8)
+    if w < n || h < n { return out }
+    let full = (n * n).to_u32()
+    for y in 0..h - n + 1 { for x in 0..w - n + 1 {
+        if sum[(y + n) * (w + 1) + x + n] + sum[y * (w + 1) + x] - sum[y * (w + 1) + x + n] - sum[(y + n) * (w + 1) + x] < full { continue }
+        for v in y..y + n { for u in x..x + n { out[v * w + u] = 1 } }
+    } }
+    // The dark rim.
+    for _ in 0..2 {
+        let rim: Vec<u64> = []
+        for y in 0..h { for x in 0..w {
+            let i = y * w + x
+            if out[i] != 0 || tiles.mean[i] * 100 >= tiles.paper[i] * 85 { continue }
+            if (x > 0 && out[i - 1] != 0) || (x + 1 < w && out[i + 1] != 0) || (y > 0 && out[i - w] != 0) || (y + 1 < h && out[i + w] != 0) { rim.push(i) }
+        } }
+        for i in rim { out[i] = 1 }
     }
     out
+}
+
+/// The tiles of the page that are part of pictures, and zones around them.
+priv struct Spots { t: i64, w: u64, h: u64, on: Vec<u8>, zones: Vec<Zone> }
+
+priv fn in_spots(s: Spots, b: Blob, size: i64) -> bool {
+    if s.w == 0 { return false }
+    let x = std.num.min(s.w - 1, ((b.x0 + b.x1) / 2 / s.t).to_u64())
+    let y = std.num.min(s.h - 1, ((b.y0 + b.y1) / 2 / s.t).to_u64())
+    s.on[y * s.w + x] != 0 || (high(b) > 6 * size && wide(b) > 6 * size && b.area * 5 > wide(b) * high(b))
+}
+
+/// Finds out which ink belongs to pictures, and from the rest how high letters are. The pictures' zones.
+priv fn mark_pictures(mut ink: Ink, g: Gray) -> Spots {
+    let zones: Vec<Zone> = []
+    let spots = Spots { t: 1, w: 0, h: 0, on: [], zones: [] }
+    for _ in 0..2 {
+        let size = ink.size
+        let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return spots } }
+        spots = Spots { t: tiles.t.to_i64(), w: tiles.w, h: tiles.h, on: picture_tiles(tiles, size), zones: [] }
+        for i in 0..ink.blobs.len() {
+            ink.pic[i] = in_spots(spots, ink.blobs[i], size)
+        }
+        let t = tiles.t.to_i64()
+        zones = []
+        for a in collect(tiles.w, tiles.h, spots.on.clone()).blobs {
+            if a.area * 10 >= 5 * wide(a) * high(a) { zones.push(Zone { x0: a.x0 * t - size, y0: a.y0 * t - size, x1: a.x1 * t + size, y1: a.y1 * t + size }) }
+        }
+        ink.size = usual_size(ink.blobs, ink.pic, ink.h)
+        if ink.size == 0 { ink.size = size }
+        if ink.size * 5 > size * 4 && ink.size * 4 < size * 5 { break }
+    }
+    spots.zones = zones
+    spots
 }
 
 /// Turns light letters on dark ground, as in the head of many tables, into dark ones on light ground.
@@ -234,7 +332,7 @@ priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
     let any = false
     for a in areas.blobs {
         let (w, h) = (wide(a), high(a))
-        if w * t.to_i64() < 3 * size || h * t.to_i64() < size || a.area * 10 < 6 * w * h { continue }
+        if w * t.to_i64() < 3 * size || h * t.to_i64() * 10 < 16 * size || a.area * 10 < 6 * w * h { continue }
         let light = tiles.paper[a.y0.to_u64() * tiles.w + a.x0.to_u64()]
         let (x0, x1) = (a.x0.to_u64() * t, a.x1.to_u64() * t)
         let (y0, y1) = (a.y0.to_u64() * t, a.y1.to_u64() * t)
@@ -258,6 +356,9 @@ priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
         let deep: u64 = 0
         for v in 0..256 { if v * 100 < light.to_u64() * 60 { deep += count[v] } }
         if deep * 100 < (y1 - y0) * (x1 - x0) * 62 { continue }
+        // Dark ground reaches around the letters. Fat letters that run into each other have ragged edges.
+        let edge = light * 45
+        if row_mean(g, y0 + 1, x0, x1) * 100 > edge || row_mean(g, y1 - 2, x0, x1) * 100 > edge || column_mean(g, x0 + 1, y0, y1) * 100 > edge || column_mean(g, x1 - 2, y0, y1) * 100 > edge { continue }
         for y in y0..y1 { for x in x0..x1 {
             let i = y * g.w + x
             let p = g.px[i].to_u32()
@@ -271,21 +372,32 @@ priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
 priv fn row_mean(g: Gray, y: u64, x0: u64, x1: u64) -> u32 { let s: u64 = 0; for x in x0..x1 { s += g.px[y * g.w + x].to_u64() }; (s / (x1 - x0)).to_u32() }
 priv fn column_mean(g: Gray, x: u64, y0: u64, y1: u64) -> u32 { let s: u64 = 0; for y in y0..y1 { s += g.px[y * g.w + x].to_u64() }; (s / (y1 - y0)).to_u32() }
 
-priv fn ink_without_rules(move first: Ink) -> Ink {
+/// The ink without rules (2) and without the bodies of pictures (3).
+priv fn ink_without_rules(move first: Ink, spots: Spots) -> Ink {
     if first.size == 0 { return first }
     let (w, h, size) = (first.w, first.h, first.size)
     let on = std.mem.take(mut first.on)
-    mark_rules(mut on, w, h, size)
-    collect(w, h, on)
+    for y in 0..h { for k in first.rows[y]..first.rows[y + 1] {
+        let r = first.runs[k]
+        let i = r.blob.to_u64()
+        if first.pic[i] && std.num.max(high(first.blobs[i]), wide(first.blobs[i])) > 6 * size { for x in r.x0.to_u64()..r.x1.to_u64() { on[y * w + x] = 3 } }
+    } }
+    let rules = mark_rules(mut on, w, h, size)
+    let clean = collect(w, h, on)
+    clean.rules = rules
+    clean.size = size
+    for i in 0..clean.blobs.len() { clean.pic[i] = in_spots(spots, clean.blobs[i], size) }
+    clean
 }
 
 /// By how much the page is askew, in degrees. The lines of text are sharpest where their feet
 /// fall on the fewest rows.
 priv fn slant_of(ink: Ink) -> f64 {
     let feet: Vec<(f64, f64)> = []
-    for b in ink.blobs {
+    for i in 0..ink.blobs.len() {
+        let b = ink.blobs[i]
         let t = high(b)
-        if t * 2 < ink.size || t > 2 * ink.size || wide(b) > 8 * t { continue }
+        if ink.pic[i] || t * 2 < ink.size || t > 2 * ink.size || wide(b) > 8 * t { continue }
         feet.push(((b.x0 + b.x1).to_f64() / 2.0, b.y1.to_f64()))
     }
     if feet.len() < 20 { return 0.0 }
