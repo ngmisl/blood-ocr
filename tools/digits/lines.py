@@ -117,7 +117,8 @@ def line():
         else:
             if not all(has(e[0],c) for c in t): t=R.choice(["من","رقم","درهم"])
             parts.append((t,f,"rtl")); lab.append(TOK["X"])
-    space=size*R.uniform(.22,.75) if R.random()<.85 else size*R.uniform(.75,2.5)
+    # most often the blank of the typeface itself, which is narrow
+    k=R.random(); space=f.getlength(" ")*R.uniform(.8,1.25) if k<.6 else size*R.uniform(.18,.7) if k<.88 else size*R.uniform(.7,2.5)
     track=size*R.uniform(0,.12) if R.random()<.12 else 0
     mono=R.uniform(1.0,1.35) if R.random()<.24 else 0  # a receipt printer gives every sign the same room
     if mono: space=size*R.uniform(.55,1.6)

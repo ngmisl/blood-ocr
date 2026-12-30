@@ -125,20 +125,25 @@ priv struct Seen { lo: f64, hi: f64, left: f64, right: f64, arabic: Guess, weste
     /// Above 0 it looks more like Arabic digits, below more like Western ones.
     lead: f64 }
 
-/// The words in a line that have digits and no letters.
-priv fn numbers_in(m: Digits, line: Gray) -> Vec<Seen> {
-    let out: Vec<Seen> = []
-    if line.w < 4 || line.h < 6 { return out }
+/// What the network says to a line, and which words in it may be numbers.
+priv struct Glance { odds: Vec<f32>, apart: Vec<f32>, spans: Vec<Span>, digits: bool,
+    /// How many points of the line a point of the network's picture is wide.
+    scale: f64 }
+
+priv fn glance(m: Digits, line: Gray, narrower: f64) -> Glance {
+    let small = scale_to(line, DIGIT_HEIGHT)
+    if narrower < 1.0 { small = narrow(small, narrower) }
     // The network needs some paper after the last digit to be sure of it.
-    let g = with_paper(scale_to(line, DIGIT_HEIGHT), PAPER)
-    if g.w < 2 * PAPER + 6 { return out }
-    let odds = say(m, g)
+    let odds = say(m, with_paper(small, PAPER))
     let n = odds.len() / SAYS
     // The two commas look alike: first find out that there is one, then which.
     let apart = odds.clone()
+    let digits = false
     for t in 0..n {
         odds[t * SAYS + COMMA] += odds[t * SAYS + DECIMAL]
         odds[t * SAYS + DECIMAL] = 0.0
+        for c in ARABIC_0..SIGN_0 { digits = digits || odds[t * SAYS + c] > 0.1 }
+        for c in WESTERN_0..DECIMAL { digits = digits || odds[t * SAYS + c] > 0.1 }
     }
     let spans: Vec<Span> = []
     let t: u64 = 0
@@ -163,13 +168,136 @@ priv fn numbers_in(m: Digits, line: Gray) -> Vec<Seen> {
             for c in x.says { spans[k - 1].says.push(c) }
         } else { spans.push(x) }
     }
-    for x in spans {
-        if x.letters || !x.says.any({ c => is_digit_say(c) }) { continue }
-        let (a, u) = guess(odds, apart, x.from, x.to, true)
-        let (b, v) = guess(odds, apart, x.from, x.to, false)
-        out.push(Seen { lo: place(line, x.from), hi: place(line, x.to), left: place(line, x.first), right: place(line, x.last + 1), arabic: a, western: b, lead: u - v })
+    let numbers: Vec<Span> = []
+    for x in spans { if !x.letters && x.says.any({ c => is_digit_say(c) }) { numbers.push(x.clone()) } }
+    Glance { odds, apart, spans: numbers, digits, scale: line.h.to_f64() / (DIGIT_HEIGHT.to_f64() * narrower) }
+}
+
+/// The words in a line that have digits and no letters. A line with digits is looked at twice, the second time
+/// a little narrower: what is read by luck is read differently then, and what comes out both times can be trusted.
+priv fn numbers_in(m: Digits, line: Gray) -> Vec<Seen> {
+    if line.w < 4 || line.h < 6 || line.w * DIGIT_HEIGHT < 6 * line.h { return [] }
+    let looks: Vec<Glance> = [glance(m, line, 1.0)]
+    if !looks[0].digits { return [] }
+    looks.push(glance(m, line, NARROWER))
+    let out: Vec<Seen> = []
+    let at = (0u64, 0u64)
+    loop {
+        let (a, b) = (at.0, at.1)
+        let (n, k) = (looks[0].spans.len(), looks[1].spans.len())
+        if a >= n && b >= k { break }
+        // What stands at the same place in both.
+        let first = if b >= k { true } else if a >= n { false } else { reach_of(looks[0], a).0 <= reach_of(looks[1], b).0 }
+        let end = if first { reach_of(looks[0], a).1 } else { reach_of(looks[1], b).1 }
+        let more = true
+        while more {
+            more = false
+            while at.0 < n && reach_of(looks[0], at.0).0 < end { end = std.f64.max(end, reach_of(looks[0], at.0).1); at.0 += 1; more = true }
+            while at.1 < k && reach_of(looks[1], at.1).0 < end { end = std.f64.max(end, reach_of(looks[1], at.1).1); at.1 += 1; more = true }
+        }
+        if at.0 == a + 1 && at.1 == b + 1 { out.push(seen_in(looks, [.Some(a), .Some(b)])); continue }
+        // Only one of them sees a number here, or they cut it into pieces differently.
+        let (one, two): (Vec<Seen>, Vec<Seen>) = ([], [])
+        for i in a..at.0 { one.push(seen_in(looks, [.Some(i), .None])) }
+        for i in b..at.1 { two.push(seen_in(looks, [.None, .Some(i)])) }
+        for x in (if all_sure(one) >= all_sure(two) { one } else { two }) { out.push(x.clone()) }
     }
     out
+}
+
+priv const NARROWER: f64 = 0.88
+
+/// From where to where a number goes, with a little room for the two looks to differ.
+priv fn reach_of(g: Glance, i: u64) -> (f64, f64) { (place(g, g.spans[i].first) - g.scale, place(g, g.spans[i].last + 1) + g.scale) }
+
+priv fn all_sure(list: [Seen]) -> f64 {
+    if list.is_empty() { return 0.0 }
+    let p = 1.0f64
+    for x in list { p *= std.f64.max(x.arabic.sure, x.western.sure) }
+    p
+}
+
+/// One number, from both looks at the line or from one of them.
+priv fn seen_in(looks: [Glance], which: [Option<u64>; 2]) -> Seen {
+    let x = Seen { lo: 0.0, hi: 0.0, left: 0.0, right: 0.0, arabic: agree(looks, which, true), western: agree(looks, which, false), lead: 0.0 }
+    let n = 0.0f64
+    for k in 0..2 { if which[k] is .Some(i) {
+        let g = looks[k]
+        let p = g.spans[i]
+        n += 1.0
+        x.lo += place(g, p.from)
+        x.hi += place(g, p.to)
+        x.left += place(g, p.first)
+        x.right += place(g, p.last + 1)
+        x.lead += fit_of(g.odds, p, true) - fit_of(g.odds, p, false)
+    } }
+    Seen { lo: x.lo / n, hi: x.hi / n, left: x.left / n, right: x.right / n, lead: x.lead / n, ..x }
+}
+
+/// The number that is the most likely one in both looks together. A look that sees none counts as a no.
+priv fn agree(looks: [Glance], which: [Option<u64>; 2], arabic: bool) -> Guess {
+    let (says, sure): (Vec<u64>, f64) = ([], -1.0)
+    for k in 0..2 { if which[k] is .Some(i) {
+        let new = best_number(looks[k].odds, looks[k].spans[i].from, looks[k].spans[i].to, arabic)
+        let sum = 0.0f64
+        for l in 0..2 { if which[l] is .Some(j) { sum += chance_of(looks[l].odds, looks[l].spans[j], arabic, new) / 2.0 } }
+        if sum > sure { says = new; sure = sum }
+    } }
+    let n = says.len()
+    let amount = ends_in_cents(says)
+    let points = (0.0f64, 0.0f64, 0.0f64)
+    for l in 0..2 { if which[l] is .Some(j) {
+        let g = looks[l]
+        let p = g.spans[j]
+        if amount { points = (points.0 + likely(g.apart, p, arabic, with_sign(says, n - 3, POINT)), points.1 + likely(g.apart, p, arabic, with_sign(says, n - 3, COMMA)), points.2 + likely(g.apart, p, arabic, with_sign(says, n - 3, DECIMAL))) }
+    } }
+    if arabic { for i in 0..n { if says[i] == COMMA {
+        let other = with_sign(says, i, DECIMAL)
+        let (one, two) = (0.0f64, 0.0f64)
+        for l in 0..2 { if which[l] is .Some(j) { one += likely(looks[l].apart, looks[l].spans[j], true, says); two += likely(looks[l].apart, looks[l].spans[j], true, other) } }
+        if two > one { says = other }
+    } } }
+    Guess { says, sure: std.num.clamp(sure, 0.0, 1.0), amount, points }
+}
+
+priv fn ends_in_cents(says: [u64]) -> bool { let n = says.len(); n >= 4 && (says[n - 3] == POINT || says[n - 3] == COMMA) && is_digit_say(says[n - 1]) && is_digit_say(says[n - 2]) && is_digit_say(says[n - 4]) }
+
+/// Whether an amount has a point or a comma doesn't count here.
+priv fn chance_of(odds: [f32], x: Span, arabic: bool, says: [u64]) -> f64 {
+    let p = likely(odds, x, arabic, says)
+    let n = says.len()
+    if ends_in_cents(says) { p += likely(odds, x, arabic, with_sign(says, n - 3, if says[n - 3] == POINT { COMMA } else { POINT })) }
+    p
+}
+
+/// How well it fits that all digits are of one kind.
+priv fn fit_of(odds: [f32], x: Span, arabic: bool) -> f64 {
+    let (lo, hi) = kind_range(arabic)
+    let fit = 0.0f64
+    for t in x.from..x.to {
+        let top = std.f32.max(odds[t * SAYS], std.f32.max(odds[t * SAYS + best_say(odds, t, SIGN_0, BETWEEN)], odds[t * SAYS + best_say(odds, t, lo, hi)]))
+        fit += std.f64.ln(top.to_f64() + 1.0e-6)
+    }
+    fit
+}
+
+priv fn kind_range(arabic: bool) -> (u64, u64) { if arabic { (ARABIC_0, SIGN_0) } else { (WESTERN_0, DECIMAL) } }
+
+/// The same line, narrower: every new column is the mean of what it covers.
+priv fn narrow(g: Gray, by: f64) -> Gray {
+    let w = std.num.max(1, std.f64.round(g.w.to_f64() * by).to_u64())
+    let step = g.w.to_f64() / w.to_f64()
+    let px = Vec.filled(w * g.h, 0u8)
+    for x in 0..w {
+        let (from, to) = (x.to_f64() * step, (x + 1).to_f64() * step)
+        let last = std.num.min(g.w - 1, to.to_u64())
+        for y in 0..g.h {
+            let sum = 0.0f64
+            for k in from.to_u64()..last + 1 { sum += g.px[y * g.w + k].to_f64() * std.f64.max(0.0, std.f64.min(to, (k + 1).to_f64()) - std.f64.max(from, k.to_f64())) }
+            px[y * w + x] = std.f64.min(255.0, sum / step + 0.5).to_u8()
+        }
+    }
+    Gray { w, h: g.h, px }
 }
 
 priv const PAPER: u64 = 8
@@ -188,7 +316,7 @@ priv fn with_paper(g: Gray, room: u64) -> Gray {
 }
 
 /// From a column of the network to a place in the line.
-priv fn place(line: Gray, column: u64) -> f64 { (2.0 * column.to_f64() - PAPER.to_f64()) * line.h.to_f64() / DIGIT_HEIGHT.to_f64() }
+priv fn place(g: Glance, column: u64) -> f64 { (2.0 * column.to_f64() - PAPER.to_f64()) * g.scale }
 
 /// Columns without a blank between them, and what seems to stand there.
 priv struct Span { from: u64, to: u64, first: u64, last: u64, letters: bool, says: Vec<u64> }
@@ -210,31 +338,6 @@ priv fn best_say(odds: [f32], t: u64, from: u64, to: u64) -> u64 {
     top
 }
 
-/// What stands between two columns if all digits are of one kind, and how well that fits.
-/// `apart` still has the two commas as the network gave them, `odds` has them as one.
-priv fn guess(odds: [f32], apart: [f32], from: u64, to: u64, arabic: bool) -> (Guess, f64) {
-    let (lo, hi) = if arabic { (ARABIC_0, SIGN_0) } else { (WESTERN_0, DECIMAL) }
-    let fit = 0.0f64
-    for t in from..to {
-        let top = std.f32.max(odds[t * SAYS], std.f32.max(odds[t * SAYS + best_say(odds, t, SIGN_0, BETWEEN)], odds[t * SAYS + best_say(odds, t, lo, hi)]))
-        fit += std.f64.ln(top.to_f64() + 1.0e-6)
-    }
-    let says = best_number(odds, from, to, lo, hi)
-    let n = says.len()
-    let amount = n >= 4 && (says[n - 3] == POINT || says[n - 3] == COMMA) && is_digit_say(says[n - 1]) && is_digit_say(says[n - 2]) && is_digit_say(says[n - 4])
-    let sure = likely(odds, from, to, lo, hi, says)
-    let points = (0.0f64, 0.0f64, 0.0f64)
-    if amount {
-        sure = std.f64.min(1.0, sure + likely(odds, from, to, lo, hi, with_sign(says, n - 3, if says[n - 3] == POINT { COMMA } else { POINT })))
-        points = (likely(apart, from, to, lo, hi, with_sign(says, n - 3, POINT)), likely(apart, from, to, lo, hi, with_sign(says, n - 3, COMMA)), likely(apart, from, to, lo, hi, with_sign(says, n - 3, DECIMAL)))
-    }
-    if arabic { for i in 0..n { if says[i] == COMMA {
-        let other = with_sign(says, i, DECIMAL)
-        if likely(apart, from, to, lo, hi, other) > likely(apart, from, to, lo, hi, says) { says = other }
-    } } }
-    (Guess { says, sure, amount, points }, fit)
-}
-
 priv fn with_sign(says: [u64], at: u64, sign: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..says.len() { out.push(if i == at { sign } else { says[i] }) }
@@ -246,7 +349,8 @@ priv struct Road { says: Vec<u64>, blank: f64, sign: f64 }
 
 /// The number that is the most likely one as a whole. Taking the best of every column by itself would drop a
 /// digit that is spread over several of them.
-priv fn best_number(odds: [f32], from: u64, to: u64, lo: u64, hi: u64) -> Vec<u64> {
+priv fn best_number(odds: [f32], from: u64, to: u64, arabic: bool) -> Vec<u64> {
+    let (lo, hi) = kind_range(arabic)
     let ways: Vec<Road> = [Road { says: [], blank: 1.0, sign: 0.0 }]
     for t in from..to {
         let can: Vec<u64> = []
@@ -291,14 +395,15 @@ priv fn same_says(a: [u64], b: [u64]) -> bool {
 }
 
 /// How likely it is that just this stands there, over all ways to spread it over the columns.
-priv fn likely(odds: [f32], from: u64, to: u64, lo: u64, hi: u64, says: [u64]) -> f64 {
+priv fn likely(odds: [f32], x: Span, arabic: bool, says: [u64]) -> f64 {
+    let (lo, hi) = kind_range(arabic)
     if says.is_empty() { return 0.0 }
     // The signs, with nothing before, between and after them.
     let n = 2 * says.len() + 1
     let at = Vec.filled(n, 0.0f64)
     at[0] = 1.0
     let (sum, start) = (0.0f64, true)
-    for t in from..to {
+    for t in x.from..x.to {
         // The other kind of digits is ruled out.
         let all = odds[t * SAYS].to_f64()
         for c in SIGN_0..WESTERN_0 { all += odds[t * SAYS + c].to_f64() }
