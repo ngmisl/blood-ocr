@@ -90,6 +90,12 @@ test "only Arabic, and still the numbers" {
     }
 }
 
+const RECEIPT: str = "متجر الواحة\n٢٨/٩/٢٠٢٦ | ١٦:٠٥\nقهوة تركية | ٢ | ٤٨٫٥٠\nخبز عربي | ٦ | ١٣٫٢٠\nزيت زيتون | ١ | ٧٩٫٠٠\nعسل جبلي | ٣ | ٢٦٤٫٧٥\nالمجموع | ٤٠٥٫٤٥\nخصم ١٠٪ | ٤٠٫٥٥\nالمبلغ المطلوب | ٣٦٤٫٩٠\n"
+test "a receipt in Arabic digits" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("receipt.png")?.replace("[?]", ""); assert t == RECEIPT } }
+
+const FORM: str = "طلب توصيل\nطريقة الدفع عند الاستلام:\n□ نقدا داخل المتجر\n□ بطاقة مصرفية\nعدد الصناديق ١٤ والوزن ٢٣ كيلوغراما\n□ أوافق على شروط التوصيل\n"
+test "a form with boxes to tick" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("form.png")?.replace("[?]", ""); assert t == FORM } }
+
 test "English and Arabic on one page" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let t = text_of("both.png")?

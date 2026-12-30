@@ -1,0 +1,368 @@
+/// Reads the digits ٠ to ٩, which Tesseract's Arabic model doesn't know but for two of them, and
+/// Western digits next to Arabic text. A small network of our own does it: it sees a line 32 points
+/// high and says for every second column which digit or sign stands there, if any.
+namespace ocr
+
+priv const DIGIT_HEIGHT: u64 = 32
+/// What the network can say. 0 is nothing new.
+priv const ARABIC_0: u64 = 1
+priv const SIGN_0: u64 = 11
+priv const BETWEEN: u64 = 20
+/// A letter, a word, a scribble: anything that is no number.
+priv const ELSE: u64 = 21
+priv const WESTERN_0: u64 = 22
+/// The Arabic decimal comma ٫. With three decimals, as in Kuwait, it matters that it isn't the other one.
+priv const DECIMAL: u64 = 32
+priv const POINT: u64 = 11
+priv const COMMA: u64 = 12
+/// Not from the network: an empty box, see `boxes.blood`.
+priv const BOX: u64 = 40
+priv const SAYS: u64 = 36
+
+/// Weights from a window of `kh` times `kw` points with `ins` numbers each to `outs` numbers.
+priv struct Window { kh: u64, kw: u64, ins: u64, outs: u64, w: Vec<f32>, b: Vec<f32> }
+
+/// Rows of points with `d` numbers each.
+priv struct Field { w: u64, h: u64, d: u64, v: Vec<f32> }
+
+priv struct Digits { layers: Vec<Window> }
+
+/// Every point of the result is the weighted sum of a window around it. Outside the picture there is nothing.
+priv fn windows(g: Field, m: Window, up: u64, side: u64, step: u64) -> Field {
+    let h = g.h + 2 * up + 1 - m.kh
+    let v = Vec.with_capacity<f32>(g.w * h * m.outs)
+    for _ in 0..g.w * h { for o in 0..m.outs { v.push(m.b[o]) } }
+    for y in 0..h {
+        for i in 0..m.kh {
+            if y + i < up || y + i - up >= g.h { continue }
+            let row = (y + i - up) * g.w
+            for x in 0..g.w {
+                let to = (y * g.w + x) * m.outs
+                for j in 0..m.kw {
+                    if x + j * step < side || x + j * step - side >= g.w { continue }
+                    let from = (row + x + j * step - side) * m.ins
+                    for k in 0..m.ins {
+                        let a = g.v[from + k]
+                        // Half of all numbers are nothing.
+                        if a != 0.0 { add_times(mut v, to, m.w, ((i * m.kw + j) * m.ins + k) * m.outs, a, m.outs) }
+                    }
+                }
+            }
+        }
+    }
+    Field { w: g.w, h, d: m.outs, v }
+}
+
+/// `v[to..] += a * w[from..]`, `n` numbers, a multiple of four.
+@inline priv fn add_times(mut v: Vec<f32>, to: u64, w: [f32], from: u64, a: f32, n: u64) {
+    let s = std.simd.f32x4.splat(a)
+    let k: u64 = 0
+    while k < n {
+        let sum = std.simd.f32x4.add(std.simd.f32x4.load_slice(v, to + k), std.simd.f32x4.mul(s, std.simd.f32x4.load_slice(w, from + k)))
+        std.simd.f32x4.store_slice(sum, mut v, to + k)
+        k += 4
+    }
+}
+
+priv fn no_less_than_nothing(mut g: Field) { for i in 0..g.v.len() { if g.v[i] < 0.0 { g.v[i] = 0.0 } } }
+
+priv fn most_of(g: Field, sx: u64, sy: u64) -> Field {
+    let (w, h) = (g.w / sx, g.h / sy)
+    let v = Vec.filled(w * h * g.d, 0.0f32)
+    for y in 0..h * sy { for x in 0..w * sx {
+        let (from, to) = ((y * g.w + x) * g.d, ((y / sy) * w + x / sx) * g.d)
+        for k in 0..g.d { if g.v[from + k] > v[to + k] { v[to + k] = g.v[from + k] } }
+    } }
+    Field { w, h, d: g.d, v }
+}
+
+/// How likely each saying is at every second column, `SAYS` numbers for each.
+priv fn say(m: Digits, g: Gray) -> Vec<f32> {
+    let now = Field { w: g.w, h: g.h, d: 1, v: ink_of(g) }
+    now = windows(now, m.layers[0], 1, 1, 1); no_less_than_nothing(mut now); now = most_of(now, 2, 2)
+    now = windows(now, m.layers[1], 1, 1, 1); no_less_than_nothing(mut now); now = most_of(now, 1, 2)
+    now = windows(now, m.layers[2], 1, 1, 1); no_less_than_nothing(mut now); now = most_of(now, 1, 2)
+    now = windows(now, m.layers[3], 0, 1, 1); no_less_than_nothing(mut now)
+    for (l, step) in [(4u64, 2u64), (5, 4)] {
+        let more = windows(now, m.layers[l], 0, 2 * step, step)
+        no_less_than_nothing(mut more)
+        for i in 0..now.v.len() { now.v[i] += more.v[i] }
+    }
+    let out = windows(now, m.layers[6], 0, 0, 1).v
+    for t in 0..out.len() / SAYS {
+        let (top, sum) = (out[t * SAYS], 0.0f32)
+        for k in 0..SAYS { top = std.f32.max(top, out[t * SAYS + k]) }
+        for k in 0..SAYS { let e = std.f32.exp(out[t * SAYS + k] - top); out[t * SAYS + k] = e; sum += e }
+        for k in 0..SAYS { out[t * SAYS + k] /= sum }
+    }
+    out
+}
+
+/// 1 where the ink is darkest, 0 on the paper, whatever the light was.
+priv fn ink_of(g: Gray) -> Vec<f32> {
+    let count = Vec.filled(256, 0u64)
+    for p in g.px { count[p.to_u64()] += 1 }
+    let (n, seen, paper, ink) = (g.px.len(), 0u64, 256u64, 256u64)
+    for i in 0..256u64 {
+        seen += count[i]
+        if ink == 256 && seen * 200 >= n { ink = i }
+        if paper == 256 && seen * 2 >= n { paper = i }
+    }
+    let span = std.num.max(20, if paper > ink { paper - ink } else { 0 }).to_f32()
+    let v = Vec.with_capacity<f32>(n)
+    for p in g.px { v.push(std.f32.max(0.0, std.f32.min(1.0, (paper.to_f32() - p.to_f32()) / span))) }
+    v
+}
+
+/// A number as one kind of digits, from left to right, and how likely it is from 0 to 1.
+///
+/// An amount ends in a point or a comma and two digits. `points` says how much it looks like `.`, `,` and `٫`:
+/// small as they are, all amounts of a page decide together which one it is.
+priv struct Guess { says: Vec<u64>, sure: f64, amount: bool, points: (f64, f64, f64) }
+
+/// A word that may be a number. No other word stands between `lo` and `hi`.
+priv struct Seen { lo: f64, hi: f64, left: f64, right: f64, arabic: Guess, western: Guess,
+    /// Above 0 it looks more like Arabic digits, below more like Western ones.
+    lead: f64 }
+
+/// The words in a line that have digits and no letters.
+priv fn numbers_in(m: Digits, line: Gray) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    if line.w < 4 || line.h < 6 { return out }
+    // The network needs some paper after the last digit to be sure of it.
+    let g = with_paper(scale_to(line, DIGIT_HEIGHT), PAPER)
+    if g.w < 2 * PAPER + 6 { return out }
+    let odds = say(m, g)
+    let n = odds.len() / SAYS
+    // The two commas look alike: first find out that there is one, then which.
+    let apart = odds.clone()
+    for t in 0..n {
+        odds[t * SAYS + COMMA] += odds[t * SAYS + DECIMAL]
+        odds[t * SAYS + DECIMAL] = 0.0
+    }
+    let spans: Vec<Span> = []
+    let t: u64 = 0
+    while t < n {
+        let x = Span { from: t, to: t, first: n, last: 0, letters: false, says: [] }
+        let before: u64 = 0
+        while x.to < n {
+            let c = best_say(odds, x.to, 0, SAYS)
+            if c == BETWEEN { break }
+            if c != 0 { x.first = std.num.min(x.first, x.to); x.last = x.to; x.letters = x.letters || c == ELSE; if c != before { x.says.push(c) } }
+            before = c
+            x.to += 1
+        }
+        t = x.to + 1
+        if x.says.is_empty() { continue }
+        let k = spans.len()
+        if k > 0 && torn(spans[k - 1], x) {
+            // What was taken for a blank is only the room around a point.
+            for u in spans[k - 1].to..x.from { apart[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS + BETWEEN] = 0.0; apart[u * SAYS + BETWEEN] = 0.0 }
+            spans[k - 1].to = x.to
+            spans[k - 1].last = x.last
+            for c in x.says { spans[k - 1].says.push(c) }
+        } else { spans.push(x) }
+    }
+    for x in spans {
+        if x.letters || !x.says.any({ c => is_digit_say(c) }) { continue }
+        let (a, u) = guess(odds, apart, x.from, x.to, true)
+        let (b, v) = guess(odds, apart, x.from, x.to, false)
+        out.push(Seen { lo: place(line, x.from), hi: place(line, x.to), left: place(line, x.first), right: place(line, x.last + 1), arabic: a, western: b, lead: u - v })
+    }
+    out
+}
+
+priv const PAPER: u64 = 8
+
+priv fn with_paper(g: Gray, room: u64) -> Gray {
+    let v = g.px.clone()
+    v.sort()
+    let paper = if v.is_empty() { 255 } else { v[v.len() / 2] }
+    let px = Vec.with_capacity<u8>((g.w + 2 * room) * g.h)
+    for y in 0..g.h {
+        for _ in 0..room { px.push(paper) }
+        for x in 0..g.w { px.push(g.px[y * g.w + x]) }
+        for _ in 0..room { px.push(paper) }
+    }
+    Gray { w: g.w + 2 * room, h: g.h, px }
+}
+
+/// From a column of the network to a place in the line.
+priv fn place(line: Gray, column: u64) -> f64 { (2.0 * column.to_f64() - PAPER.to_f64()) * line.h.to_f64() / DIGIT_HEIGHT.to_f64() }
+
+/// Columns without a blank between them, and what seems to stand there.
+priv struct Span { from: u64, to: u64, first: u64, last: u64, letters: bool, says: Vec<u64> }
+
+/// `١٢. ٥٠` and `7 :30` are one number each: a receipt printer gives every sign the same room, so there is a lot around a point.
+priv fn torn(a: Span, b: Span) -> bool {
+    if a.letters || b.letters || b.first - a.last > 20 { return false }
+    let (end, start) = (a.says[a.says.len() - 1], b.says[0])
+    let (sign, after) = if end >= SIGN_0 && end <= 14 { (end, 0u64) } else if start >= SIGN_0 && start <= 14 { (start, 1u64) } else { return false }
+    if !a.says.any({ c => is_digit_say(c) }) || (after == 0 && !is_digit_say(start)) || (after == 1 && !is_digit_say(end)) { return false }
+    let digits: u64 = 0
+    while after + digits < b.says.len() && is_digit_say(b.says[after + digits]) { digits += 1 }
+    match sign { 13 => digits == 2, 14 => digits > 0, _ => digits == 2 || digits == 3 }
+}
+
+priv fn best_say(odds: [f32], t: u64, from: u64, to: u64) -> u64 {
+    let top = from
+    for c in from..to { if odds[t * SAYS + c] > odds[t * SAYS + top] { top = c } }
+    top
+}
+
+/// What stands between two columns if all digits are of one kind, and how well that fits.
+/// `apart` still has the two commas as the network gave them, `odds` has them as one.
+priv fn guess(odds: [f32], apart: [f32], from: u64, to: u64, arabic: bool) -> (Guess, f64) {
+    let (lo, hi) = if arabic { (ARABIC_0, SIGN_0) } else { (WESTERN_0, DECIMAL) }
+    let fit = 0.0f64
+    for t in from..to {
+        let top = std.f32.max(odds[t * SAYS], std.f32.max(odds[t * SAYS + best_say(odds, t, SIGN_0, BETWEEN)], odds[t * SAYS + best_say(odds, t, lo, hi)]))
+        fit += std.f64.ln(top.to_f64() + 1.0e-6)
+    }
+    let says = best_number(odds, from, to, lo, hi)
+    let n = says.len()
+    let amount = n >= 4 && (says[n - 3] == POINT || says[n - 3] == COMMA) && is_digit_say(says[n - 1]) && is_digit_say(says[n - 2]) && is_digit_say(says[n - 4])
+    let sure = likely(odds, from, to, lo, hi, says)
+    let points = (0.0f64, 0.0f64, 0.0f64)
+    if amount {
+        sure = std.f64.min(1.0, sure + likely(odds, from, to, lo, hi, with_sign(says, n - 3, if says[n - 3] == POINT { COMMA } else { POINT })))
+        points = (likely(apart, from, to, lo, hi, with_sign(says, n - 3, POINT)), likely(apart, from, to, lo, hi, with_sign(says, n - 3, COMMA)), likely(apart, from, to, lo, hi, with_sign(says, n - 3, DECIMAL)))
+    }
+    if arabic { for i in 0..n { if says[i] == COMMA {
+        let other = with_sign(says, i, DECIMAL)
+        if likely(apart, from, to, lo, hi, other) > likely(apart, from, to, lo, hi, says) { says = other }
+    } } }
+    (Guess { says, sure, amount, points }, fit)
+}
+
+priv fn with_sign(says: [u64], at: u64, sign: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..says.len() { out.push(if i == at { sign } else { says[i] }) }
+    out
+}
+
+/// A number up to some column, and how likely it is if nothing stands in that column, or still its last sign.
+priv struct Road { says: Vec<u64>, blank: f64, sign: f64 }
+
+/// The number that is the most likely one as a whole. Taking the best of every column by itself would drop a
+/// digit that is spread over several of them.
+priv fn best_number(odds: [f32], from: u64, to: u64, lo: u64, hi: u64) -> Vec<u64> {
+    let ways: Vec<Road> = [Road { says: [], blank: 1.0, sign: 0.0 }]
+    for t in from..to {
+        let can: Vec<u64> = []
+        for c in SIGN_0..BETWEEN { if odds[t * SAYS + c] > 0.002 { can.push(c) } }
+        for c in lo..hi { if odds[t * SAYS + c] > 0.002 { can.push(c) } }
+        let new: Vec<Road> = []
+        for w in ways {
+            let last = if w.says.is_empty() { 0 } else { w.says[w.says.len() - 1] }
+            let stay = if last == 0 { 0.0 } else { w.sign * odds[t * SAYS + last].to_f64() }
+            add_way(mut new, w.says, (w.blank + w.sign) * odds[t * SAYS].to_f64(), stay)
+            for c in can {
+                let more = w.says.clone()
+                more.push(c)
+                // The same sign twice needs a blank between.
+                add_way(mut new, more, 0.0, (if c == last { w.blank } else { w.blank + w.sign }) * odds[t * SAYS + c].to_f64())
+            }
+        }
+        new.sort_by { (a: Road, b: Road) -> Ordering => if a.blank + a.sign > b.blank + b.sign { .Less } else if a.blank + a.sign < b.blank + b.sign { .Greater } else { .Equal } }
+        new.truncate(MOST_WAYS)
+        let top = new[0].blank + new[0].sign
+        if top <= 0.0 { break }
+        for k in 0..new.len() { new[k].blank /= top; new[k].sign /= top }
+        ways = new
+    }
+    ways[0].says.clone()
+}
+
+priv const MOST_WAYS: u64 = 12
+
+priv fn add_way(mut ways: Vec<Road>, says: [u64], blank: f64, sign: f64) {
+    for k in 0..ways.len() { if same_says(ways[k].says, says) { ways[k].blank += blank; ways[k].sign += sign; return } }
+    let own: Vec<u64> = []
+    for c in says { own.push(c) }
+    ways.push(Road { says: own, blank, sign })
+}
+
+priv fn same_says(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = a.len()
+    while i > 0 { i -= 1; if a[i] != b[i] { return false } }
+    true
+}
+
+/// How likely it is that just this stands there, over all ways to spread it over the columns.
+priv fn likely(odds: [f32], from: u64, to: u64, lo: u64, hi: u64, says: [u64]) -> f64 {
+    if says.is_empty() { return 0.0 }
+    // The signs, with nothing before, between and after them.
+    let n = 2 * says.len() + 1
+    let at = Vec.filled(n, 0.0f64)
+    at[0] = 1.0
+    let (sum, start) = (0.0f64, true)
+    for t in from..to {
+        // The other kind of digits is ruled out.
+        let all = odds[t * SAYS].to_f64()
+        for c in SIGN_0..WESTERN_0 { all += odds[t * SAYS + c].to_f64() }
+        all += odds[t * SAYS + DECIMAL].to_f64()
+        for c in lo..hi { all += odds[t * SAYS + c].to_f64() }
+        let new = Vec.filled(n, 0.0f64)
+        let whole = 0.0f64
+        for i in 0..n {
+            let c = if i % 2 == 0 { 0 } else { says[i / 2] }
+            let came = at[i]
+            if i > 0 && !(start && i > 1) { came += at[i - 1] }
+            if i > 1 && i % 2 == 1 && says[i / 2] != says[i / 2 - 1] { came += at[i - 2] }
+            new[i] = came * odds[t * SAYS + c].to_f64() / std.f64.max(all, 1.0e-9)
+            whole += new[i]
+        }
+        if whole <= 0.0 { return 0.0 }
+        for i in 0..n { new[i] /= whole }
+        sum += std.f64.ln(whole)
+        at = new
+        start = false
+    }
+    std.f64.exp(sum) * (at[n - 1] + at[n - 2])
+}
+
+/// The number as it is written, first digit first. `right`: it stands in a line that is read from the right.
+priv fn number_text(says: [u64], right: bool) -> str {
+    let arabic = false
+    for c in says { arabic = arabic || c < SIGN_0 }
+    let (a, z) = (0u64, says.len())
+    let (before, after) = ("", "")
+    // What stands around it: brackets, a full stop, a percent sign.
+    let (open, shut) = (z > 0 && says[0] == 17, z > 0 && says[z - 1] == 18)
+    if open { a += 1 }
+    if shut && z > a { z -= 1 }
+    let (unit, plus) = ("", "")
+    while a < z && !is_digit_say(says[a]) {
+        let s = sign_text(says[a], arabic)
+        if says[a] == 16 { unit = s } else if says[a] == 19 || says[a] == 15 { plus = s } else if right { after = "$s$after" } else { before.push(s) }
+        a += 1
+    }
+    while z > a && !is_digit_say(says[z - 1]) {
+        z -= 1
+        let s = sign_text(says[z], arabic)
+        if says[z] == 16 { unit = s } else if says[z] == 19 || (says[z] == 15 && right) { plus = s } else if right { before.push(s) } else { after = "$s$after" }
+    }
+    // Between Arabic digits a dash doesn't hold the parts together: the one on the right is read first.
+    let parts: Vec<str> = [""]
+    for i in a..z {
+        if says[i] == 15 && arabic { parts.push(""); continue }
+        parts[parts.len() - 1].push(if is_digit_say(says[i]) { digit_text(says[i]) } else { sign_text(says[i], arabic) })
+    }
+    let core = ""
+    let i = parts.len()
+    while i > 0 { i -= 1; core.push(parts[i]); if i > 0 { core.push("-") } }
+    "$before${if open { "(" } else { "" }}$plus$core$unit${if shut { ")" } else { "" }}$after"
+}
+
+priv fn is_digit_say(c: u64) -> bool { (c >= ARABIC_0 && c < SIGN_0) || (c >= WESTERN_0 && c < DECIMAL) }
+
+priv fn digit_text(c: u64) -> str {
+    let ARABIC: [str; 10] = ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"]
+    if c < SIGN_0 { ARABIC[c - ARABIC_0].clone() } else { "${c - WESTERN_0}" }
+}
+
+priv fn sign_text(c: u64, arabic: bool) -> str {
+    match c { 11 => ".", 12 => ",", 13 => ":", 14 => "/", 15 => "-", 16 => if arabic { "٪" } else { "%" }, 17 => "(", 18 => ")", 19 => "+", 32 => "٫", 40 => "□", _ => "" }
+}

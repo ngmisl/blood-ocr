@@ -296,3 +296,26 @@ priv fn read_codes(move d: Vec<u8>, letters: u64, blank: u64) -> Vec<Option<u32>
     for (c, i) in pairs { if c != blank { out[c] = .Some(i) } }
     out
 }
+
+/// The digit reader, as `tools/pack_digits.py` writes it.
+priv fn load_digits(data: [u8]) -> Digits fails { BadModel } {
+    let b = Bytes { d: data.to_vec(), at: 0 }
+    let layers: Vec<Window> = []
+    let n = b.size(16)?
+    for _ in 0..n {
+        let (kh, kw, ins, outs) = (b.size(8)?, b.size(8)?, b.size(256)?, b.size(256)?)
+        let units: Vec<f32> = []
+        for _ in 0..outs { units.push(b.real()?.to_f32()) }
+        let bias: Vec<f32> = []
+        for _ in 0..outs { bias.push(b.real()?.to_f32()) }
+        let many = kh * kw * ins * outs
+        let at = b.take(many)?
+        let w = Vec.with_capacity<f32>(many)
+        for i in 0..many { w.push(signed(b.d[at + i]) * units[i % outs]) }
+        layers.push(Window { kh, kw, ins, outs, w, b: bias })
+    }
+    if layers.len() != 7 || layers[0].ins != 1 || layers[6].outs != SAYS { fail BadModel { why: "the digit reader has another shape" } }
+    Digits { layers }
+}
+
+priv fn signed(b: u8) -> f32 { let v = b.to_f32(); if v > 127.0 { v - 256.0 } else { v } }

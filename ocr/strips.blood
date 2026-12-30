@@ -141,7 +141,8 @@ priv fn gutter(g: Cells, x0: i64, x1: i64, y: i64) -> bool {
     both * g.c >= 6 * g.size
 }
 
-priv fn find_strips(ink: Ink, g: Gray, look: Look) -> Strips {
+/// `zeros`: on a page with Arabic digits, whose zero is a dot.
+priv fn find_strips(ink: Ink, g: Gray, look: Look, zeros: bool) -> Strips {
     let n = ink.blobs.len()
     let of_blob = Vec.filled(n, NO_STRIP)
     let size = ink.size
@@ -171,11 +172,20 @@ priv fn find_strips(ink: Ink, g: Gray, look: Look) -> Strips {
             if p != q && !gutter(grid, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) && !rule_between(ink, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) { up[q.to_u64()] = p }
         }
     }
+    let dots = if zeros { bridge(mut up, ink, ids) } else { [] }
     let list: Vec<Strip> = []
     for i in ids {
         let t = top_of(mut up, i).to_u64()
         if of_blob[t] == NO_STRIP { of_blob[t] = list.len().to_u32(); list.push(Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: 0, mid: 0.0, tilt: 0.0, sag: 0.0 }) }
         of_blob[i.to_u64()] = of_blob[t]
+    }
+    // Each zero goes where a letter goes that it hangs together with.
+    let beside: Vec<Option<u32>> = []
+    if !dots.is_empty() {
+        let letter_of = Vec.filled(n, NO_STRIP)
+        for i in ids { letter_of[top_of(mut up, i).to_u64()] = i }
+        for i in dots { let k = letter_of[top_of(mut up, i).to_u64()]; beside.push(if k == NO_STRIP { .None } else { .Some(k) }) }
+        for i in dots { of_blob[i.to_u64()] = NO_STRIP }
     }
     let groups: Vec<Vec<u32>> = []
     for _ in list { groups.push([]) }
@@ -185,9 +195,52 @@ priv fn find_strips(ink: Ink, g: Gray, look: Look) -> Strips {
     join_strips(mut list, mut groups, ink, grid, true)
     part_lines(mut list, mut groups, ink)
     for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
+    for k in 0..beside.len() { if beside[k] is .Some(i) {
+        let (at, b) = (of_blob[i.to_u64()], ink.blobs[dots[k].to_u64()])
+        of_blob[dots[k].to_u64()] = at
+        let s = list[at.to_u64()]
+        list[at.to_u64()] = Strip { x0: std.num.min(s.x0, b.x0), x1: std.num.max(s.x1, b.x1), ..s }
+    } }
     add_dots(ink, g, look, mut list, mut of_blob)
     give_room(mut list, size)
     Strips { list, of_blob }
+}
+
+/// `٢٠٠٦` looks like two letters with a wide blank between them: the Arabic zero is a dot, half way up.
+/// Gives back all such dots.
+priv fn bridge(mut up: Vec<u32>, ink: Ink, letters: [u32]) -> Vec<u32> {
+    let size = ink.size
+    let all: Vec<(i64, u32, bool)> = []
+    for i in letters { all.push((ink.blobs[i.to_u64()].x0, i, false)) }
+    for i in 0..ink.blobs.len() {
+        let b = ink.blobs[i]
+        let (w, h) = (wide(b), high(b))
+        if !ink.pic[i] && std.num.max(w, h) * 10 < 5 * size && std.num.min(w, h) * 10 >= size && w <= 2 * h && h <= 2 * w && !is_letter(b, size) { all.push((b.x0, i.to_u32(), true)) }
+    }
+    all.sort_by { (a: (i64, u32, bool), b: (i64, u32, bool)) -> Ordering => a.0.cmp(b.0) }
+    for i in 0..all.len() {
+        let a = ink.blobs[all[i].1.to_u64()]
+        let j = i + 1
+        while j < all.len() {
+            let b = ink.blobs[all[j].1.to_u64()]
+            if b.x0 - a.x1 > 6 * size { break }
+            j += 1
+            if !(all[i].2 || all[j - 1].2) || b.x0 < a.x1 || (b.x0 - a.x1) * 10 > 12 * size || !half_way(a, all[i].2, b, all[j - 1].2, size) || rule_between(ink, a.x1, b.x0, (b.y0 + b.y1) / 2) { continue }
+            let (p, q) = (top_of(mut up, all[i].1), top_of(mut up, all[j - 1].1))
+            if p != q { up[q.to_u64()] = p }
+        }
+    }
+    let dots: Vec<u32> = []
+    for a in all { if a.2 { dots.push(a.1) } }
+    dots
+}
+
+/// Is the dot half way up the letter beside it, or level with the other dot?
+priv fn half_way(a: Blob, dot_a: bool, b: Blob, dot_b: bool, size: i64) -> bool {
+    if dot_a && dot_b { let d = a.y0 + a.y1 - b.y0 - b.y1; return std.num.max(d, -d) * 5 <= 2 * size }
+    let (dot, letter) = if dot_a { (a, b) } else { (b, a) }
+    let (mid, h) = (dot.y0 + dot.y1, high(letter))
+    h * 10 >= 6 * size && h <= 2 * size && mid * 5 >= 2 * (letter.y0 * 5 + h) && mid * 5 <= 2 * (letter.y1 * 5 - h)
 }
 
 /// Which of the letters are as high as several lines beside them, as the first one of a chapter.

@@ -165,3 +165,44 @@ test "which words get a mark" {
     // Arabic words that are in no list need more.
     assert word("الطلبيه", 80.0, false) && !word("الطلبيه", 80.0, true) && !word("الطلبيه", 90.0, false)
 }
+
+/// Signs as the digit reader names them, from left to right as they stand in the picture.
+fn says_of(s: str) -> Vec<u64> {
+    let ALL = "٠١٢٣٤٥٦٧٨٩.,:/-%()+"
+    let out: Vec<u64> = []
+    for c in s.chars() {
+        if c >= '0' && c <= '9' { out.push(WESTERN_0 + (c - '0').to_u64()); continue }
+        if c == 0x66b { out.push(DECIMAL); continue }
+        let k: u64 = 1
+        for a in ALL.chars() { if a == c { out.push(k) }; k += 1 }
+    }
+    out
+}
+
+test "a number is written in the order in which it is read" {
+    assert number_text(says_of("٤٤٫٨٨"), true) == "٤٤٫٨٨"
+    assert number_text(says_of("١٢/٣/٢٠٢٦"), true) == "١٢/٣/٢٠٢٦"
+    // Between Arabic digits a dash turns the parts around, as every browser shows it.
+    assert number_text(says_of("١٧-٠٣-٢٠٢٦"), true) == "٢٠٢٦-٠٣-١٧"
+    assert number_text(says_of("2026-03-17"), true) == "2026-03-17"
+    // The percent sign stands on either side of the number, and the full stop on the left.
+    assert number_text(says_of("%٥٠"), true) == "٥٠٪" && number_text(says_of("٥٠%"), true) == "٥٠٪"
+    assert number_text(says_of(".٢٠٢٦"), true) == "٢٠٢٦." && number_text(says_of("2026."), false) == "2026."
+    assert number_text(says_of("(٤٥)"), true) == "(٤٥)" && number_text(says_of("(1,250.00)"), false) == "(1,250.00)"
+    assert number_text(says_of("+٩٧١"), true) == "+٩٧١" && number_text([BOX], true) == "□"
+}
+
+fn span(s: str, at: u64) -> Span { Span { from: at, to: at + 10, first: at + 1, last: at + 9, letters: false, says: says_of(s) } }
+
+test "a number that a printer has torn at the point is one again" {
+    assert torn(span("١٢.", 0), span("٥٠", 20)) && torn(span("١٢", 0), span(".٥٠", 20)) && torn(span("7", 0), span(":30", 20))
+    assert !torn(span("١٢", 0), span("٥٠", 20)) && !torn(span("١٢.", 0), span("٥٠", 60)) && !torn(span("7:", 0), span("3", 20))
+}
+
+test "the digit reader is there, and an empty line has no number" {
+    let d = load_digits(unzip(DIG, DIG_SIZE)?)?
+    assert numbers_in(d, Gray { w: 200, h: 40, px: Vec.filled(8000, 255u8) }).is_empty()
+    assert numbers_in(d, Gray { w: 3, h: 3, px: Vec.filled(9, 0u8) }).is_empty()
+    let broken = try { load_digits([1, 2, 3])?; false } catch { _ => true }
+    assert broken
+}

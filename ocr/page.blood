@@ -9,12 +9,14 @@ pub struct Reader {
     /// This model is only asked for numbers.
     numbers: Option<u64>,
     curves: Curves,
+    /// Only asked on pages with Arabic text.
+    digits: Option<Digits>,
 }
 
 pub fn Reader.new(move models: Vec<Model>) -> Reader {
     let right: Vec<bool> = []
     for m in models { let any = false; for l in m.letters { any = any || l.turn is .Right }; right.push(any) }
-    Reader { models, right, numbers: .None, curves: curves() }
+    Reader { models, right, numbers: .None, curves: curves(), digits: .None }
 }
 
 /// The languages whose models are built in.
@@ -31,17 +33,21 @@ pub fn Reader.built_in(languages: [Language]) -> Reader fails { BadModel } {
     for l in languages { alone = alone && l == .Arabic }
     if alone { models.push(unpack(ENG, ENG_SIZE)?) }
     let r = Reader.new(models)
+    let arabic = false
+    for l in languages { arabic = arabic || l == .Arabic }
+    if arabic { r.digits = .Some(load_digits(unzip(DIG, DIG_SIZE)?)?) }
     if alone { r.numbers = .Some(r.models.len() - 1) }
     r
 }
 
 priv fn only_numbers(r: Reader, m: u64) -> bool { match r.numbers { .Some(n) => n == m, .None => false } }
 
-priv fn unpack(packed: str, size: u64) -> Model fails { BadModel } {
-    let data = try {
+priv fn unpack(packed: str, size: u64) -> Model fails { BadModel } { load_model(unzip(packed, size)?)? }
+
+priv fn unzip(packed: str, size: u64) -> Vec<u8> fails { BadModel } {
+    try {
         std.compress.deflate.inflate_zlib(std.enc.base64_decode_vec(packed, .Standard)?, std.compress.deflate.Options { max_out: size })?
     } catch { _ => fail BadModel { why: "a model that is built in is damaged" } }
-    load_model(data)?
 }
 
 /// A word with its place on the page, in points from the top left corner.
@@ -89,7 +95,7 @@ priv const LYING: f64 = 72.0
 priv const SHORT: f64 = 5.0
 priv const SAMPLE: u64 = 6
 
-priv struct Sheet { g: Gray, ink: Ink, strips: Strips, slant: f64, pictures: Vec<Zone> }
+priv struct Sheet { g: Gray, ink: Ink, strips: Strips, slant: f64, pictures: Vec<Zone>, look: Look }
 
 priv fn lay_flat(move g: Gray) -> Sheet {
     let page = g
@@ -102,10 +108,10 @@ priv fn lay_flat(move g: Gray) -> Sheet {
     if turn_dark_areas(mut page, ink.size, look.shades) { fresh = false }
     if !fresh { ink = collect(page.w, page.h, find_ink(page)); spots = mark_pictures(mut ink, page) }
     let clean = ink_without_rules(ink, spots)
-    let strips = find_strips(clean, page, look)
+    let strips = find_strips(clean, page, look, false)
     let pictures: Vec<Zone> = []
     for z in spots.zones { pictures.push(z) }
-    Sheet { g: page, ink: clean, strips, slant, pictures }
+    Sheet { g: page, ink: clean, strips, slant, pictures, look }
 }
 
 /// `shades`: more than black and white, which only a scanner makes. `even`: large areas of exactly one
@@ -193,14 +199,46 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     if sure < NO_TEXT && page.strips.list.len() >= 10 { page.strips.list = [] }
     let ids: Vec<u64> = []
     for i in 0..page.strips.list.len() { ids.push(i) }
-    let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, !r.right[first]) })
+    let read = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Reading { read_strip(r, page, i, first, !r.right[first]) })
+    let found: Vec<Option<Piece>> = []
+    for x in read { found.push(x.piece.clone()) }
     // Only a page that surely has some Arabic may have a little of it anywhere.
     if !r.right[first] && has_arabic(found) {
         let again: Vec<u64> = []
         for i in 0..found.len() { if weak_piece(found[i]) { again.push(i) } }
-        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, false) })
-        for k in 0..again.len() { found[again[k]] = new[k].clone() }
+        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
+        for k in 0..again.len() { found[again[k]] = new[k].piece.clone(); read[again[k]] = new[k].clone() }
     }
+    if r.digits is .Some(d) { if has_arabic(found) {
+        // Only now is it known that a dot can be a zero, and that a number may go on behind it.
+        let old = std.mem.replace(mut page.strips, find_strips(page.ink, page.g, page.look, true))
+        let (kept, fresh): (Vec<Option<u64>>, Vec<u64>) = ([], [])
+        for i in 0..page.strips.list.len() { kept.push(same_strip(old.list, page.strips.list[i])); if kept[i] is .None { fresh.push(i) } }
+        let new = std.tasks.par_map_dynamic(fresh, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
+        let (all, at): (Vec<Reading>, u64) = ([], 0)
+        for k in kept { match k { .Some(j) => { all.push(read[j].clone()) }, .None => { all.push(new[at].clone()); at += 1 } } }
+        read = all
+        found = []
+        ids = []
+        for i in 0..read.len() { found.push(read[i].piece.clone()); ids.push(i) }
+        let seen = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Vec<Seen> { look_for_numbers(d, page, i) })
+        let lead = lead_of(seen)
+        // Without its empty boxes a line is read once more.
+        let boxes: Vec<(u64, u64)> = []
+        for b in boxes_on(page.ink, page.strips) { if !in_a_number(page.ink.blobs[b.0], seen[b.1]) { boxes.push(b) } }
+        if !boxes.is_empty() {
+            let again: Vec<u64> = []
+            for b in boxes { paint_over(mut page.ink, b.0); if !again.contains(b.1) { again.push(b.1) } }
+            let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> (Reading, Vec<Seen>) { (read_strip(r, page, i, first, false), look_for_numbers(d, page, i)) })
+            for k in 0..again.len() { read[again[k]] = new[k].0.clone(); seen[again[k]] = new[k].1.clone() }
+        }
+        same_points(mut seen, lead)
+        for i in ids {
+            let here: Vec<Blob> = []
+            for b in boxes { if b.1 == i { here.push(page.ink.blobs[b.0]) } }
+            if !seen[i].is_empty() || !here.is_empty() { found[i] = with_numbers(r, page, i, read[i], seen[i], lead, here) }
+        }
+    } }
     if r.right[first] && has_arabic(found) { say_what_is_missing(mut found, page) }
     for p in found { if p is .Some(x) { pieces.push(x.clone()) } }
     if only_noise(pieces, ids.len()) { pieces = [] }
@@ -208,6 +246,8 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     for z in page.ink.rules { rules.push(Rule { x0: z.x0.to_f64(), x1: z.x1.to_f64(), y: (z.y0 + z.y1).to_f64() / 2.0 }) }
     Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters, rules }
 }
+
+priv fn same_strip(list: [Strip], s: Strip) -> Option<u64> { list.find_index({ o => o.x0 == s.x0 && o.x1 == s.x1 && o.y0 == s.y0 && o.y1 == s.y1 && o.letters == s.letters }) }
 
 /// Hardly any of the pieces is text, and that little is in doubt: noise, a pattern or a drawing.
 priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
@@ -258,7 +298,7 @@ priv fn tokens_of(r: Reader, parts: [Part], right: bool) -> Vec<Token> {
     let out: Vec<Token> = []
     for (k, back) in order_of(r, parts, right) {
         let t = parts[k]
-        let text = text_of(r.models[t.model], t.word, back).replace("‘‘", "“").replace("’’", "”")
+        let text = if !t.says.is_empty() { number_text(t.says, right) } else { text_of(r.models[t.model], t.word, back) }.replace("‘‘", "“").replace("’’", "”")
         if text.trim().is_empty() { continue }
         out.push(Token { text, sure: t.word.sure, known: t.word.known, x0: t.word.left, x1: t.word.right })
     }
@@ -268,7 +308,8 @@ priv fn tokens_of(r: Reader, parts: [Part], right: bool) -> Vec<Token> {
 /// Not a speck, a shadow at the edge of the sheet or a part of a picture that only looks like letters.
 priv fn plausible(p: Sheet, s: Strip, words: [Token]) -> bool {
     let (sum, n) = (0.0f64, 0u64)
-    for w in words { let l = letters_long(w.text); sum += w.sure * l.to_f64(); n += l }
+    // Only the digit reader says ٢ to ٩. If it isn't sure which ones they are, it still is a number.
+    for w in words { let l = letters_long(w.text); sum += (if two_to_nine(w.text) { std.f64.max(w.sure, LEAST) } else { w.sure }) * l.to_f64(); n += l }
     let sure = sum / std.num.max(1, n).to_f64()
     if sure < LEAST { return false }
     let says = false
@@ -282,6 +323,8 @@ priv fn plausible(p: Sheet, s: Strip, words: [Token]) -> bool {
     }
     !in_picture(p, s) || sure >= 85.0 && n > 3
 }
+
+priv fn two_to_nine(s: str) -> bool { for c in s.chars() { if c >= 0x662 && c <= 0x669 { return true } }; false }
 
 /// | [ ] { } / \ : ' `, alone they are no text but what is left of a frame.
 priv const BARS: [u32; 11] = [0x7c, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x5c, 0x3a, 0x27, 0x60, 0x20]
@@ -357,7 +400,8 @@ priv fn mean_sure(w: [Word]) -> f64 {
 priv const WEAK: f64 = 85.0
 
 /// `doubt`: worth a second look with another model. `plain`: no Arabic letters, but read with the Arabic model.
-priv struct Part { word: Word, model: u64, doubt: bool, plain: bool }
+/// `says`: a number that the digit reader has read. Its word has no letters then.
+priv struct Part { word: Word, model: u64, doubt: bool, plain: bool, says: Vec<u64> = [] }
 
 /// Weak words, and what has no Arabic letters but was read with the Arabic model: it often drops digits.
 priv fn part_of(r: Reader, w: Word, model: u64) -> Part {
@@ -496,9 +540,12 @@ priv fn most_used(r: Reader, parts: [Part], first: u64) -> u64 {
     best
 }
 
-priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Option<Piece> {
+/// What was read in a line, word by word, and what became of it.
+priv struct Reading { parts: Vec<Part>, piece: Option<Piece> }
+
+priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Reading {
     let s = p.strips.list[i]
-    if in_picture(p, s) && (s.letters < 4 || (s.x1 - s.x0) < 2 * (s.y1 - s.y0)) { return .None }
+    if in_picture(p, s) && (s.letters < 4 || (s.x1 - s.x0) < 2 * (s.y1 - s.y0)) { return Reading { parts: [], piece: .None } }
     let parts = read_with(r, p, i, first, room_for(r, first))
     if in_doubt(parts) { for m in 0..r.models.len() { if m != first {
         let new = read_with(r, p, i, m, room_for(r, m))
@@ -520,6 +567,12 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Opt
             if part_sure(new) > part_sure(parts) && !(strict && only_looks_arabic(r, parts, new, -1.0, 1.0e9)) { parts = new }
         } }
     }
+    let piece = piece_of(r, p, i, parts, lost)
+    Reading { parts, piece }
+}
+
+priv fn piece_of(r: Reader, p: Sheet, i: u64, parts: [Part], lost: bool) -> Option<Piece> {
+    let s = p.strips.list[i]
     if parts.is_empty() { return if lost { .Some(unread(s)) } else { .None } }
     let right = votes_right(r, parts)
     let out = tokens_of(r, parts, right)
@@ -646,3 +699,112 @@ priv fn sides_of(r: Reader, parts: [Part]) -> Vec<Side> {
 priv fn votes_right(r: Reader, parts: [Part]) -> bool { from_right(sides_of(r, parts)) }
 priv fn order_of(r: Reader, parts: [Part], right: bool) -> Vec<(u64, bool)> { in_order(sides_of(r, parts), right) }
 priv fn letters_long(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+
+priv fn look_for_numbers(d: Digits, p: Sheet, i: u64) -> Vec<Seen> {
+    let s = p.strips.list[i]
+    if in_picture(p, s) || (s.y1 - s.y0) > 6 * p.ink.size { return [] }
+    let (g, left) = cut_out(p.g, p.ink, p.strips, i, (0.1, 0.15))
+    let out = numbers_in(d, g)
+    for k in 0..out.len() {
+        out[k].lo += left.to_f64()
+        out[k].hi += left.to_f64()
+        out[k].left += left.to_f64()
+        out[k].right += left.to_f64()
+    }
+    out
+}
+
+/// Does this page have Arabic digits, above 0, or Western ones? A single stroke can be a one of either kind,
+/// and a small circle a five or a zero.
+priv fn lead_of(seen: [Vec<Seen>]) -> f64 {
+    let sum = 0.0f64
+    for l in seen { for x in l { sum += std.num.clamp(x.lead, -4.0, 4.0) } }
+    std.num.clamp(sum / 2.0, -6.0, 6.0)
+}
+
+/// Whether it says `12.50`, `12,50` or `١٢٫٥٠` is the same all over a page.
+priv fn same_points(mut seen: Vec<Vec<Seen>>, lead: f64) {
+    for arabic in [true, false] {
+        let (n, a, b, c) = (0u64, 0.0f64, 0.0f64, 0.0f64)
+        for l in seen { for x in l {
+            let g = if arabic { x.arabic.clone() } else { x.western.clone() }
+            let sum = g.points.0 + g.points.1 + g.points.2
+            if !g.amount || (kind_of(x, lead) > 0.0) != arabic || sum <= 0.0 { continue }
+            n += 1
+            a += g.points.0 / sum
+            b += (g.points.1 + if arabic { 0.0 } else { g.points.2 }) / sum
+            c += if arabic { g.points.2 / sum } else { 0.0 }
+        } }
+        if n < 2 { continue }
+        let sign = if a >= b && a >= c { POINT } else if b >= c { COMMA } else { DECIMAL }
+        for i in 0..seen.len() { for k in 0..seen[i].len() {
+            if arabic { if seen[i][k].arabic.amount { let at = seen[i][k].arabic.says.len() - 3; seen[i][k].arabic.says[at] = sign } }
+            else if seen[i][k].western.amount { let at = seen[i][k].western.says.len() - 3; seen[i][k].western.says[at] = sign }
+        } }
+    }
+}
+
+/// Above 0 these are Arabic digits, all of the page taken into account.
+priv fn kind_of(x: Seen, lead: f64) -> f64 { x.lead + lead - std.num.clamp(x.lead, -4.0, 4.0) / 2.0 }
+
+/// In some typefaces a zero or a five is as square as a box.
+priv fn in_a_number(b: Blob, seen: [Seen]) -> bool {
+    let mid = (b.x0 + b.x1).to_f64() / 2.0
+    for x in seen { if mid > x.left - 2.0 && mid < x.right + 2.0 && std.f64.max(x.arabic.sure, x.western.sure) > 0.5 { return true } }
+    false
+}
+
+/// Puts the numbers that the digit reader has found in the place of what the other models made of them.
+priv fn with_numbers(r: Reader, p: Sheet, i: u64, old: Reading, seen: [Seen], lead: f64, boxes: [Blob]) -> Option<Piece> {
+    let parts: Vec<Part> = []
+    for t in old.parts { parts.push(t.clone()) }
+    for x in seen {
+        let own = kind_of(x, lead)
+        let arabic = own > 0.0
+        let g = if arabic { x.arabic.clone() } else { x.western.clone() }
+        // Which kind it is may be in doubt as well.
+        let sure = g.sure / (1.0 + std.f64.exp(-std.f64.abs(own)))
+        parts = put_in(r, parts, x, g, arabic, sure)
+    }
+    for b in boxes {
+        let k = parts.len()
+        while k > 0 && parts[k - 1].word.left + parts[k - 1].word.right > (b.x0 + b.x1).to_f64() { k -= 1 }
+        let new = Part { word: Word { letters: [], sure: 100.0, left: b.x0.to_f64(), right: b.x1.to_f64(), known: true }, model: 0, doubt: false, plain: false, says: [BOX] }
+        parts = put_at(parts, k, new)
+    }
+    let s = p.strips.list[i]
+    piece_of(r, p, i, parts, like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0))
+}
+
+priv fn put_in(r: Reader, move parts: Vec<Part>, x: Seen, g: Guess, arabic: bool, sure: f64) -> Vec<Part> {
+    let (out, here): (Vec<Part>, Vec<Part>) = ([], [])
+    let at: u64 = 0
+    for t in parts {
+        let mid = (t.word.left + t.word.right) / 2.0
+        if mid > x.lo && mid < x.hi { here.push(t.clone()) } else { if mid <= x.lo { at = out.len() + 1 }; out.push(t.clone()) }
+    }
+    let new = Part { word: Word { letters: [], sure: 100.0 * sure, left: x.left, right: x.right, known: true }, model: 0, doubt: false, plain: false, says: g.says.clone() }
+    if !better_number(r, here, g, arabic, sure, x.lead) { return parts }
+    put_at(out, at, new)
+}
+
+priv fn put_at(parts: [Part], at: u64, new: Part) -> Vec<Part> {
+    let all: Vec<Part> = []
+    for k in 0..parts.len() { if k == at { all.push(new.clone()) }; all.push(parts[k].clone()) }
+    if at == parts.len() { all.push(new.clone()) }
+    all
+}
+
+priv fn better_number(r: Reader, here: [Part], g: Guess, arabic: bool, sure: f64, lead: f64) -> bool {
+    // Nobody else has seen anything here. Clearly Arabic digits are worth a word with a mark.
+    if here.is_empty() { return sure > 0.8 || (arabic && lead > 4.0) }
+    let was = letters_in(r, here)
+    let old: Vec<Word> = []
+    let word = false
+    for t in here { old.push(t.word.clone()); word = word || (t.word.known && t.word.sure >= WEAK && t.word.letters.len() >= 3 && has_right(r.models[t.model], t.word)) }
+    if word { return false }
+    if arabic { return true }
+    // The same digits: then it is about a comma, a percent sign or a gap that isn't there, and it needs no mark for that.
+    if digits_of(was) == digits_of(number_text(g.says, false)) { return 100.0 * sure >= DOUBTFUL }
+    100.0 * sure > mean_sure(old)
+}

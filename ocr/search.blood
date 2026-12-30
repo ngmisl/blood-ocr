@@ -119,8 +119,21 @@ priv fn read_odds(m: Model, o: Odds, step: f64) -> Vec<Word> {
         for k in 0..3 { if s.fresh[k] is .Some(w) { offer(mut s, 3 + k, w) } }
     }
     let out = cut_words(s, m, best_way(s), o.w, step)
-    for i in 0..out.len() { mend_end(m, mut out[i]) }
+    for i in 0..out.len() { mend_ones(m, mut out[i]); mend_end(m, mut out[i]) }
     out
+}
+
+/// In some typefaces the letter `ا` looks just like the digit `١`. Between Arabic letters it is the letter.
+priv fn mend_ones(m: Model, mut w: Word) {
+    let (letters, ones, others) = (0u64, 0u64, 0u64)
+    for i in w.letters { let l = m.letters[i.to_u64()]; if l.turn is .Right { letters += 1 } else if l.text == "١" { ones += 1 } else if l.digit { others += 1 } }
+    if ones == 0 || others > 0 || letters < 2 { return }
+    let alef = match m.letters.find_index({ l => l.text == "ا" }) { .Some(i) => i.to_u32(), .None => { return } }
+    for i in 0..w.letters.len() { if m.letters[w.letters[i].to_u64()].text == "١" { w.letters[i] = alef } }
+    let (a, b) = (0u64, w.letters.len())
+    while a < b && !(m.letters[w.letters[a].to_u64()].turn is .Right) { a += 1 }
+    while b > a && !(m.letters[w.letters[b - 1].to_u64()].turn is .Right) { b -= 1 }
+    w.known = is_listed(m.books.words, w.letters, a, b)
 }
 
 /// The last letter of an Arabic word and what it is mistaken for: the comma (the model knows no Arabic one),

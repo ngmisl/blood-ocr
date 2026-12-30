@@ -1,0 +1,56 @@
+/// Empty boxes in a line of text: one to tick on a form, or what is drawn for a sign that the typeface lacks.
+/// The models take them for letters: an empty box next to a word can even become a `لا`, a "no".
+namespace ocr
+
+/// Four straight sides with nothing between them, about as large as a letter.
+priv fn is_box(ink: Ink, id: u64) -> bool {
+    let b = ink.blobs[id]
+    let (w, h, size) = (wide(b), high(b), ink.size)
+    if h < 8 || w < 5 || h * 10 < size * 5 || h > 2 * size || w * 10 < h * 3 || w * 10 > h * 14 || b.area * 4 > 3 * w * h { return false }
+    let slack = std.num.max(1, h / 12)
+    // Every row is a side on the left and one on the right, but for the first ones and the last ones.
+    let (above, below, middle, other) = (0i64, 0i64, 0i64, 0i64)
+    for y in b.y0.to_u64()..b.y1.to_u64() {
+        let (n, from, to, thick) = (0u64, b.x1, b.x0, 0i64)
+        for k in ink.rows[y]..ink.rows[y + 1] {
+            let r = ink.runs[k]
+            if r.blob.to_u64() != id { continue }
+            n += 1
+            from = std.num.min(from, r.x0.to_i64())
+            to = std.num.max(to, r.x1.to_i64())
+            thick = std.num.max(thick, (r.x1 - r.x0).to_i64())
+        }
+        if from > b.x0 + slack || to < b.x1 - slack {
+            // On a page that was askew, the lines above and below end a little higher on one side.
+            if y.to_i64() < b.y0 + slack || y.to_i64() >= b.y1 - slack { continue }
+            return false
+        }
+        if n == 1 { if middle == 0 { above += 1 } else { below += 1 } }
+        else if n == 2 && thick * 3 <= w && below == 0 { middle += 1 }
+        else { other += 1 }
+    }
+    above > 0 && below > 0 && middle * 2 > h && above * 4 <= h && below * 4 <= h && other <= slack / 2
+}
+
+/// The boxes on a page, each with the line it stands in.
+priv fn boxes_on(ink: Ink, all: Strips) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..ink.blobs.len() { if all.of_blob[i] != NO_STRIP && is_box(ink, i) && is_empty_inside(ink, ink.blobs[i]) { out.push((i, all.of_blob[i].to_u64())) } }
+    out
+}
+
+/// Nothing stands in it, neither a tick nor a letter.
+priv fn is_empty_inside(ink: Ink, b: Blob) -> bool {
+    let (x0, x1, y0, y1) = (b.x0 + wide(b) / 3, b.x1 - wide(b) / 3, b.y0 + high(b) / 4, b.y1 - high(b) / 4)
+    for y in y0..y1 { for x in x0..x1 { if ink.on[y.to_u64() * ink.w + x.to_u64()] == 1 { return false } } }
+    true
+}
+
+/// From now on the box counts as a part of a form, not of the text.
+priv fn paint_over(mut ink: Ink, box: u64) {
+    let b = ink.blobs[box]
+    for y in b.y0.to_u64()..b.y1.to_u64() { for k in ink.rows[y]..ink.rows[y + 1] {
+        let r = ink.runs[k]
+        if r.blob.to_u64() == box { for x in r.x0..r.x1 { ink.on[y * ink.w + x.to_u64()] = 2 } }
+    } }
+}
