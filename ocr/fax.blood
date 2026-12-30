@@ -1,0 +1,163 @@
+/// The compression of fax machines, as scanners use it for black and white pages in TIFF and PDF:
+/// ITU-T T.4 (Group 3) and T.6 (Group 4).
+namespace ocr
+
+/// Lengths of runs and their codes, "run code".
+priv const WHITE_RUNS: str = "0 00110101 1 000111 2 0111 3 1000 4 1011 5 1100 6 1110 7 1111 8 10011 9 10100 10 00111 11 01000 12 001000 13 000011 14 110100 15 110101 16 101010 17 101011 18 0100111 19 0001100 20 0001000 21 0010111 22 0000011 23 0000100 24 0101000 25 0101011 26 0010011 27 0100100 28 0011000 29 00000010 30 00000011 31 00011010 32 00011011 33 00010010 34 00010011 35 00010100 36 00010101 37 00010110 38 00010111 39 00101000 40 00101001 41 00101010 42 00101011 43 00101100 44 00101101 45 00000100 46 00000101 47 00001010 48 00001011 49 01010010 50 01010011 51 01010100 52 01010101 53 00100100 54 00100101 55 01011000 56 01011001 57 01011010 58 01011011 59 01001010 60 01001011 61 00110010 62 00110011 63 00110100 64 11011 128 10010 192 010111 256 0110111 320 00110110 384 00110111 448 01100100 512 01100101 576 01101000 640 01100111 704 011001100 768 011001101 832 011010010 896 011010011 960 011010100 1024 011010101 1088 011010110 1152 011010111 1216 011011000 1280 011011001 1344 011011010 1408 011011011 1472 010011000 1536 010011001 1600 010011010 1664 011000 1728 010011011"
+priv const BLACK_RUNS: str = "0 0000110111 1 010 2 11 3 10 4 011 5 0011 6 0010 7 00011 8 000101 9 000100 10 0000100 11 0000101 12 0000111 13 00000100 14 00000111 15 000011000 16 0000010111 17 0000011000 18 0000001000 19 00001100111 20 00001101000 21 00001101100 22 00000110111 23 00000101000 24 00000010111 25 00000011000 26 000011001010 27 000011001011 28 000011001100 29 000011001101 30 000001101000 31 000001101001 32 000001101010 33 000001101011 34 000011010010 35 000011010011 36 000011010100 37 000011010101 38 000011010110 39 000011010111 40 000001101100 41 000001101101 42 000011011010 43 000011011011 44 000001010100 45 000001010101 46 000001010110 47 000001010111 48 000001100100 49 000001100101 50 000001010010 51 000001010011 52 000000100100 53 000000110111 54 000000111000 55 000000100111 56 000000101000 57 000001011000 58 000001011001 59 000000101011 60 000000101100 61 000001011010 62 000001100110 63 000001100111 64 0000001111 128 000011001000 192 000011001001 256 000001011011 320 000000110011 384 000000110100 448 000000110101 512 0000001101100 576 0000001101101 640 0000001001010 704 0000001001011 768 0000001001100 832 0000001001101 896 0000001110010 960 0000001110011 1024 0000001110100 1088 0000001110101 1152 0000001110110 1216 0000001110111 1280 0000001010010 1344 0000001010011 1408 0000001010100 1472 0000001010101 1536 0000001011010 1600 0000001011011 1664 0000001100100 1728 0000001100101"
+priv const LONG_RUNS: str = " 1792 00000001000 1856 00000001100 1920 00000001101 1984 000000010010 2048 000000010011 2112 000000010100 2176 000000010101 2240 000000010110 2304 000000010111 2368 000000011100 2432 000000011101 2496 000000011110 2560 000000011111"
+
+/// For each 13 bits: how long the code at their start is, and the run it stands for. Length 0: none.
+priv fn run_table(codes: str) -> Vec<(u8, u16)> {
+    let out = Vec.filled(8192, (0u8, 0u16))
+    let run: Option<u16> = .None
+    for part in codes.split(" ") {
+        if part.is_empty() { continue }
+        match run {
+            .None => { let n: u16 = 0; for c in part.chars() { n = n * 10 + (c - '0').to_u16() }; run = .Some(n) },
+            .Some(n) => {
+                let (at, long) = (0u64, part.len())
+                for c in part.chars() { at = at * 2 + if c == '1' { 1 } else { 0 } }
+                let free = 13 - long
+                for k in 0..1u64 << free { out[(at << free) + k] = (long.to_u8(), n) }
+                run = .None
+            },
+        }
+    }
+    out
+}
+
+/// How the lines are written.
+@derive(Copy)
+pub struct Fax {
+    pub w: u64,
+    /// 0 if not known.
+    pub h: u64,
+    /// Below 0: Group 4. 0: every line on its own. Above 0: a bit after the end of a line tells which.
+    pub k: i64,
+    /// Every line begins with a new byte.
+    pub align: bool = false,
+    /// The bits of each byte come in the other order.
+    pub turned: bool = false,
+}
+
+priv struct Bits { data: Vec<u8>, at: u64 }
+
+priv fn peek_bits(b: Bits, n: u64) -> u64 {
+    let v: u64 = 0
+    let first = b.at / 8
+    for i in first..first + 4 { v = v * 256 + if i < b.data.len() { b.data[i].to_u64() } else { 0 } }
+    (v >> (32 - n - b.at % 8)) & ((1u64 << n) - 1)
+}
+
+/// A whole run: any number of long codes and a short one.
+priv fn run_of(mut b: Bits, table: [(u8, u16)]) -> Option<u64> {
+    let sum: u64 = 0
+    while sum < 1_000_000 {
+        let (long, run) = table[peek_bits(b, 13)]
+        if long == 0 { return .None }
+        b.at += long.to_u64()
+        sum += run.to_u64()
+        if run < 64 { return .Some(sum) }
+    }
+    .None
+}
+
+/// The largest picture, in points.
+priv const MOST_POINTS: u64 = 40_000_000
+
+/// A picture, and whether all of it could be read. What is missing is white.
+pub struct Opened { pub g: Gray, pub whole: bool }
+
+/// Black runs become 0 and white ones 255. `None` if nothing could be read or the size makes no sense.
+pub fn read_fax(data: [u8], f: Fax) -> Option<Opened> {
+    let w = f.w
+    if w == 0 || w > 60_000 || f.h * w > MOST_POINTS || f.h > 100_000 { return .None }
+    let (white, black) = (run_table("$WHITE_RUNS$LONG_RUNS"), run_table("$BLACK_RUNS$LONG_RUNS"))
+    let b = Bits { data: data.to_vec(), at: 0 }
+    if f.turned { for i in 0..b.data.len() { let (v, t) = (b.data[i], 0u8); for k in 0..8u8 { if v >> k & 1 == 1 { t |= 128u8 >> k } }; b.data[i] = t } }
+    let end = b.data.len() * 8
+    let px: Vec<u8> = []
+    // Where the colour changes: white to black at the even places, back at the odd ones.
+    let last: Vec<u64> = []
+    let (rows, whole) = (0u64, true)
+    while b.at < end && (f.h == 0 || rows < f.h) && (rows + 1) * w <= MOST_POINTS {
+        if f.align { b.at = (b.at + 7) / 8 * 8 }
+        let flat = f.k >= 0
+        if f.k < 0 { if peek_bits(b, 24) == 0x001001 { break } } else {
+            // Ends of lines: eleven zeros or more, then a one. Several in a row end the page.
+            let ends: u64 = 0
+            while b.at < end && peek_bits(b, 11) == 0 {
+                while b.at < end && peek_bits(b, 1) == 0 { b.at += 1 }
+                b.at += 1
+                ends += 1
+                if f.k > 0 { flat = peek_bits(b, 1) == 1; b.at += 1 }
+            }
+            if ends > 1 && rows > 0 || b.at >= end { break }
+            if ends == 0 && f.k > 0 { flat = peek_bits(b, 1) == 1; b.at += 1 }
+        }
+        let now: Vec<u64> = []
+        let good = if flat { flat_row(mut b, w, white, black, mut now) } else { bent_row(mut b, w, last, white, black, mut now) }
+        if !good {
+            whole = false
+            // Group 3 goes on after the next end of a line, with the line before in place of this one.
+            if f.k < 0 { break }
+            while b.at < end && peek_bits(b, 12) != 1 { b.at += 1 }
+            now = last.clone()
+        }
+        let start = px.len()
+        for _ in 0..w { px.push(255) }
+        let i: u64 = 0
+        while i < now.len() { for x in now[i]..if i + 1 < now.len() { now[i + 1] } else { w } { px[start + x] = 0 }; i += 2 }
+        last = now
+        rows += 1
+    }
+    if rows == 0 { return .None }
+    let h = if f.h == 0 { rows } else { f.h }
+    // A last line or two may be missing: many scanners count them wrongly.
+    whole = whole && rows + 2 + h / 100 >= h
+    if px.len() < w * h { px.resize_u8(w * h, 255) }
+    .Some(Opened { g: Gray { w, h, px }, whole })
+}
+
+priv fn flat_row(mut b: Bits, w: u64, white: [(u8, u16)], black: [(u8, u16)], mut now: Vec<u64>) -> bool {
+    let (x, dark) = (0u64, false)
+    while x < w {
+        match run_of(mut b, if dark { black } else { white }) {
+            .None => { return false },
+            .Some(n) => { x = std.num.min(w, x + n); now.push(x); dark = !dark },
+        }
+    }
+    true
+}
+
+/// A line told by how it differs from the one above.
+priv fn bent_row(mut b: Bits, w: u64, last: [u64], white: [(u8, u16)], black: [(u8, u16)], mut now: Vec<u64>) -> bool {
+    let (x, begun, dark, i) = (0u64, false, false, 0u64)
+    while x < w {
+        // The next change above to the other colour, right of here.
+        while i > 0 && last[i - 1] > x { i -= 1 }
+        while i < last.len() && (last[i] < x || last[i] == x && begun || (i % 2 == 1) != dark) { i += 1 }
+        let up = if i < last.len() { last[i] } else { w }
+        let v = peek_bits(b, 7)
+        let (long, shift): (u64, i64) = if v >= 64 { (1, 0) } else if v >= 48 { (3, 1) } else if v >= 32 { (3, -1) } else if v >= 16 { (3, 9) } else if v >= 8 { (4, 8) } else if v >= 6 { (6, 2) } else if v >= 4 { (6, -2) } else if v == 3 { (7, 3) } else if v == 2 { (7, -3) } else { return false }
+        b.at += long
+        if shift == 8 { x = if i + 1 < last.len() { last[i + 1] } else { w } }
+        else if shift == 9 {
+            for _ in 0..2 {
+                match run_of(mut b, if dark { black } else { white }) {
+                    .None => { return false },
+                    .Some(n) => { x = std.num.min(w, x + n); now.push(x); dark = !dark },
+                }
+            }
+        } else {
+            let to = up.to_i64() + shift
+            if to < x.to_i64() { return false }
+            x = std.num.min(w, to.to_u64())
+            now.push(x)
+            dark = !dark
+        }
+        begun = true
+    }
+    true
+}

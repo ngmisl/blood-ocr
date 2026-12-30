@@ -5,8 +5,10 @@ They keep their own terms; the licence of this project does not change them.
 ## Tesseract
 
 - The trained models for English and Arabic are the files `eng.traineddata` and `ara.traineddata` of
-  [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), tag 4.1.0, unchanged.
-- `model.blood`, `network.blood`, `noise.blood`, `books.blood`, `search.blood` and parts of `picture.blood`
+  [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), tag 4.1.0. The models
+  themselves are unchanged: `tools/pack_models.py` checks their checksums and packs them into the source
+  files `ocr/model_eng.blood` and `ocr/model_ara.blood`, so that nothing has to be installed.
+- In `ocr/`, `model.blood`, `network.blood`, `noise.blood`, `books.blood`, `search.blood` and parts of `picture.blood`
   and `line.blood` follow [Tesseract](https://github.com/tesseract-ocr/tesseract) 5: the file format, the
   layers of the network, the search for the best reading and the rules for words and numbers. They are
   written anew in Blood, and changed.
@@ -16,12 +18,12 @@ Version 2.0. The text is in [LICENSE-APACHE](LICENSE-APACHE).
 
 ## Leptonica
 
-`picture.blood` makes pictures larger and smaller the way [Leptonica](http://www.leptonica.org/) 1.84 does,
+`ocr/picture.blood` makes pictures larger and smaller the way [Leptonica](http://www.leptonica.org/) 1.84 does,
 so that the network sees the same points. Written anew in Blood.
 
 ```
 Copyright (C) 2001-2020 Leptonica.  All rights reserved.
- -
+
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions
 are met:
@@ -31,7 +33,7 @@ are met:
    copyright notice, this list of conditions and the following
    disclaimer in the documentation and/or other materials
    provided with the distribution.
- -
+
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
 ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
 LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
@@ -43,6 +45,5 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
 OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- *====================================================================*/
 
 ```

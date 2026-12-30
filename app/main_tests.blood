@@ -1,0 +1,88 @@
+/// Reads the sample pictures and compares the text. All of it is invented.
+namespace blood_ocr
+
+priv fn read_page_of(r: ocr.Reader, move o: ocr.Opened) -> ocr.Page needs { std.tasks.Tasks } { ocr.read_page(r, o.g) }
+
+priv fn text_of(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ocr.BadModel, ocr.NoPicture } {
+    let r = ocr.Reader.built_in([.English, .Arabic])?
+    ocr.page_text(read_page_of(r, ocr.open_picture(std.sys.Fs.read("samples/$name")?, 0)?), true)
+}
+
+priv const LETTER: str = "Delivery of the pumps
+Thank you for your letter of 14 March 2026. The two pumps leave our store on Monday and reach
+you by Thursday at the latest.
+
+Please quote reference QX-20417 in all correspondence. Payment of AED 18,640.50 is due within 30
+days.
+
+With kind regards
+Sample Trading FZE
+"
+
+priv const TABLE: str = "Price list
+Item | Quantity | Price | Amount
+Office chair, black | 12 | 310.00 | 3,720.00
+LED panel 60x60 | 45 | 89.90 | 4,045.50
+Door handle, brass | 8 | 46.25 | 370.00
+Total | 65 | 8,135.50
+"
+
+test "a letter that lies askew, in black and white" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.png")?; assert t == LETTER } }
+test "the same letter turned by a quarter" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("turned.png")?; assert t == LETTER } }
+test "a table with rules" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("table.png")?; assert t == TABLE } }
+test "a photo of the table, dark at one side" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("photo.jpg")?.replace("[?]", ""); assert t == TABLE } }
+
+test "two columns" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let t = text_of("columns.png")?
+        assert t.contains("some 340 kilometres.\n\nOlder houses")
+        assert t.contains("From the tower the view reaches as far as the\nislands. The way up has 212 steps.")
+        assert !t.contains("|")
+    }
+}
+
+test "Arabic, with numbers in it" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let t = text_of("arabic.png")?
+        assert t.starts_with("إشعار إلى جميع المستأجرين\n")
+        assert t.contains("يستحق مبلغ 4250 درهم خلال 30 يوما من تاريخ الفاتورة.")
+    }
+}
+
+test "English and Arabic on one page" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let t = text_of("both.png")?
+        assert t.contains("The lift is out of service on 21 June 2026 from 8:30 until noon.\n")
+        assert t.contains("المصعد خارج الخدمة يوم 21 يونيو 2026 حتى الظهر.\n")
+    }
+}
+
+test "a TIFF with two pages in Group 4" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let data = std.sys.Fs.read("samples/two.tif")?
+        assert ocr.count_pages(data) == 2
+        let r = ocr.Reader.built_in([.English])?
+        assert ocr.page_text(read_page_of(r, ocr.open_picture(data, 0)?), true) == LETTER
+        assert ocr.page_text(read_page_of(r, ocr.open_picture(data, 1)?), true).starts_with("Price list\nItem | Quantity | Price | Amount\n")
+    }
+}
+
+priv fn refused(d: [u8]) -> bool { try { let _ = ocr.open_picture(d, 0)?; false } catch { ocr.NoPicture { .. } => true } }
+
+test "what is no picture is refused" {
+    let empty: Vec<u8> = []
+    assert refused(empty) && refused(std.bytes.of_str("hello, I am no picture")) && refused(std.bytes.of_str("II*"))
+}
+
+test "there is no text where there is none" {
+    provide { std.tasks.PoolTasks } {
+        let r = ocr.Reader.built_in([.English, .Arabic])?
+        for (w, h, v) in [(400u64, 300u64, 255u8), (400, 300, 0), (1, 1, 0), (9, 700, 128), (700, 9, 0)] {
+            assert ocr.read_page(r, ocr.Gray { w, h, px: Vec.filled(w * h, v) }).pieces.is_empty()
+        }
+        // Noise.
+        let (px, s): (Vec<u8>, u64) = ([], 7)
+        for _ in 0..300 * 200 { s = s * 48271 % 2147483647; px.push((s % 256).to_u8()) }
+        assert ocr.read_page(r, ocr.Gray { w: 300, h: 200, px }).pieces.is_empty()
+    }
+}

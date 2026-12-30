@@ -111,6 +111,8 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         }
     }
     let pieces: Vec<Piece> = []
+    // Noise, a pattern, a drawing: in no direction is it text.
+    if sure < NO_TEXT && page.strips.list.len() >= 10 { page.strips.list = [] }
     let ids: Vec<u64> = []
     for i in 0..page.strips.list.len() { ids.push(i) }
     let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, !r.right[first]) })
@@ -122,9 +124,17 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         for k in 0..again.len() { found[again[k]] = new[k].clone() }
     }
     for p in found { if p is .Some(x) { pieces.push(x.clone()) } }
+    if only_noise(pieces, ids.len()) { pieces = [] }
     let rules: Vec<Rule> = []
     for z in page.ink.rules { rules.push(Rule { x0: z.x0.to_f64(), x1: z.x1.to_f64(), y: (z.y0 + z.y1).to_f64() / 2.0 }) }
     Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters, rules }
+}
+
+/// Hardly any of the pieces is text, and that little is in doubt: noise, a pattern or a drawing.
+priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
+    let (sum, n) = (0.0f64, 0u64)
+    for p in pieces { for t in p.words { let l = letters_long(t.text); sum += t.sure * l.to_f64(); n += l } }
+    n < 2 * tried + 4 && sum < DOUBTFUL * n.to_f64()
 }
 
 /// At least two sure words of three Arabic letters or more.
@@ -217,6 +227,9 @@ priv fn in_picture(p: Sheet, s: Strip) -> bool {
     false
 }
 
+/// Below this, the longest pieces of a page are no text. Upside down it is some 50, right way up 80 or more.
+priv const NO_TEXT: f64 = 48.0
+
 /// So sure is only the right model.
 priv const CLEAR: f64 = 88.0
 
@@ -273,7 +286,11 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Opt
     let s = p.strips.list[i]
     if in_picture(p, s) && (s.letters < 4 || (s.x1 - s.x0) < 2 * (s.y1 - s.y0)) { return .None }
     let parts = read_with(r, p, i, first, room_for(r, first))
-    if in_doubt(parts) { for m in 0..r.models.len() { if m != first { parts = better_of(r, strict, parts, read_with(r, p, i, m, room_for(r, m))) } } }
+    if in_doubt(parts) { for m in 0..r.models.len() { if m != first {
+        let new = read_with(r, p, i, m, room_for(r, m))
+        if r.right[m] && !r.right[first] && mostly_arabic(r, new) { for k in 0..parts.len() { if parts[k].word.letters.len() <= 3 && !has_digit(r.models[first], parts[k].word) { parts[k].doubt = true } } }
+        parts = better_of(r, strict, parts, new)
+    } } }
     // A little more or less paper around the letters often makes the difference.
     if in_doubt(parts) {
         let m = most_used(r, parts, first)
@@ -294,6 +311,15 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Opt
     join_amounts(mut out)
     .Some(Piece { words: out, x0: s.x0.to_f64(), x1: s.x1.to_f64(), base: s.base.to_f64(), size: (s.y1 - s.y0).to_f64(), right })
 }
+
+/// Then a short word that the other model finds in it, sure as it may be, is most likely an Arabic one.
+priv fn mostly_arabic(r: Reader, parts: [Part]) -> bool {
+    let (all, arabic) = (0u64, 0u64)
+    for t in parts { for l in t.word.letters { all += 1; if r.models[t.model].letters[l.to_u64()].turn is .Right { arabic += 1 } } }
+    arabic >= 6 && arabic * 10 >= all * 6 && part_sure(parts) >= 80.0
+}
+
+priv fn has_digit(m: Model, w: Word) -> bool { for c in text_of(m, w, false).chars() { if c >= '0' && c <= '9' { return true } }; false }
 
 /// Below this, a whole line is not read.
 priv const BAD: f64 = 65.0

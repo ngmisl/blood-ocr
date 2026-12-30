@@ -1,0 +1,128 @@
+/// From the bytes of a file to pictures. Blood's own package reads most kinds. Black and white TIFF, as
+/// scanners write it, and files with several pages are done here.
+namespace ocr
+
+pub struct NoPicture { pub why: str }
+
+/// How many pages a file has: more than one only for TIFF.
+pub fn count_pages(data: [u8]) -> u64 { std.num.max<u64>(1, directories(data).len()) }
+
+/// Page `n` of a file, counted from 0.
+pub fn open_picture(data: [u8], n: u64) -> Opened fails { NoPicture } {
+    let list = directories(data)
+    if n > 0 && n >= list.len() { fail NoPicture { why: "no such page" } }
+    if !list.is_empty() { if black_and_white(data, list[n]) is .Some(t) { return read_two_tone(data, t)? } }
+    // The package reads the first page: let the file begin with the one we want.
+    let copy: Vec<u8> = []
+    if n > 0 {
+        copy = data.to_vec()
+        for k in 0..4 { copy[4 + k] = (list[n] >> (8 * if data[0] == 'I' { k } else { 3 - k }) & 255).to_u8() }
+    }
+    let p = try { image.decode(if n > 0 { copy.view_of() } else { data }, image.Caps.default())? } catch {
+        image.Error.PixelLimit { w, h } => fail NoPicture { why: "too large: $w by $h points" },
+        image.Error.Unsupported => fail NoPicture { why: "no picture, or of a kind that is not supported" },
+        image.Error.Malformed => fail NoPicture { why: "no picture, or a damaged one" },
+    }
+    Opened { g: gray_of(p), whole: true }
+}
+
+priv fn number_at(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    if at + n > d.len() { return 0 }
+    for k in 0..n { v = v * 256 + d[at + if d[0] == 'I' { n - 1 - k } else { k }].to_u64() }
+    v
+}
+
+/// Where the directories of a TIFF file are, one for each page.
+priv fn directories(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if d.len() < 8 || !(d[0] == 'I' && d[1] == 'I' && d[2] == 42 && d[3] == 0 || d[0] == 'M' && d[1] == 'M' && d[2] == 0 && d[3] == 42) { return out }
+    let at = number_at(d, 4, 4)
+    while at >= 8 && at + 6 <= d.len() && out.len() < 10_000 {
+        // A file must not lead in a circle.
+        for o in out { if o == at { return out } }
+        out.push(at)
+        at = number_at(d, at + 2 + 12 * number_at(d, at, 2), 4)
+    }
+    out
+}
+
+priv struct TwoTone { w: u64, h: u64, pack: u64, white_is_zero: bool, turned: bool, options: u64, rows: u64, at: Vec<u64>, long: Vec<u64> }
+
+/// All numbers of one entry.
+priv fn entry_values(d: [u8], at: u64) -> Vec<u64> {
+    let (kind, n) = (number_at(d, at + 2, 2), number_at(d, at + 4, 4))
+    let size = if kind == 3 { 2u64 } else if kind == 4 { 4 } else { 1 }
+    let out: Vec<u64> = []
+    if n > 1_000_000 { return out }
+    let from = if n * size <= 4 { at + 8 } else { number_at(d, at + 8, 4) }
+    if from + n * size > d.len() { return out }
+    for k in 0..n { out.push(number_at(d, from + k * size, size)) }
+    out
+}
+
+priv fn black_and_white(d: [u8], dir: u64) -> Option<TwoTone> {
+    let t = TwoTone { w: 0, h: 0, pack: 1, white_is_zero: true, turned: false, options: 0, rows: 0, at: [], long: [] }
+    let bits: u64 = 1
+    for k in 0..number_at(d, dir, 2) {
+        let at = dir + 2 + 12 * k
+        if at + 12 > d.len() { return .None }
+        let tag = number_at(d, at, 2)
+        let v = entry_values(d, at)
+        if v.is_empty() { continue }
+        let one = v[0]
+        if tag == 256 { t.w = one } else if tag == 257 { t.h = one } else if tag == 258 { bits = one } else if tag == 259 { t.pack = one }
+        else if tag == 262 { t.white_is_zero = one == 0 } else if tag == 266 { t.turned = one == 2 } else if tag == 273 { t.at = v } else if tag == 277 { if one != 1 { return .None } }
+        else if tag == 278 { t.rows = one } else if tag == 279 { t.long = v } else if tag == 292 { t.options = one }
+    }
+    if bits != 1 || t.w == 0 || t.h == 0 || t.at.is_empty() { return .None }
+    .Some(t)
+}
+
+priv fn read_two_tone(d: [u8], t: TwoTone) -> Opened fails { NoPicture } {
+    if t.w > 60_000 || t.h > 100_000 || t.w * t.h > MOST_POINTS { fail NoPicture { why: "too large: ${t.w} by ${t.h} points" } }
+    let each = if t.rows == 0 { t.h } else { std.num.min(t.h, t.rows) }
+    let out: Vec<u8> = []
+    let whole = true
+    for i in 0..t.at.len() {
+        let done = out.len() / t.w
+        if done >= t.h { break }
+        let h = std.num.min(each, t.h - done)
+        let from = t.at[i]
+        if from >= d.len() { whole = false; break }
+        let end = std.num.min(d.len(), from + if i < t.long.len() && t.long[i] > 0 { t.long[i] } else { d.len() - from })
+        let part = d[from..end]
+        if t.pack >= 2 && t.pack <= 4 {
+            let f = Fax { w: t.w, h, k: if t.pack == 4 { -1 } else if t.pack == 3 && t.options % 2 == 1 { 1 } else { 0 }, align: t.pack == 2, turned: t.turned }
+            match read_fax(part, f) { .Some(o) => { whole = whole && o.whole; for v in o.g.px { out.push(if t.white_is_zero { v } else { 255 - v }) } }, .None => fail NoPicture { why: "a damaged picture" } }
+            continue
+        }
+        let row = (t.w + 7) / 8
+        let bytes = if t.pack == 1 { part.to_vec() } else if t.pack == 32773 { runs_of_bytes(part, row * h) } else if t.pack == 8 || t.pack == 32946 {
+            try { std.compress.deflate.inflate_zlib(part, std.compress.deflate.Options { max_out: row * h })? } catch { _ => fail NoPicture { why: "a damaged picture" } }
+        } else { fail NoPicture { why: "a black and white TIFF with a compression that is not supported" } }
+        for y in 0..h { for x in 0..t.w {
+            let at = y * row + x / 8
+            let v = if at < bytes.len() { bytes[at] } else { whole = false; if t.white_is_zero { 0u8 } else { 255 } }
+            let bit = if t.turned { v >> (x % 8).to_u8() } else { v >> (7 - x % 8).to_u8() } & 1
+            out.push(if (bit == 1) == t.white_is_zero { 0 } else { 255 })
+        } }
+    }
+    if out.is_empty() { fail NoPicture { why: "a damaged picture" } }
+    whole = whole && out.len() == t.w * t.h
+    if out.len() < t.w * t.h { out.resize_u8(t.w * t.h, 255) }
+    Opened { g: Gray { w: t.w, h: t.h, px: out }, whole }
+}
+
+/// PackBits: a count and as many bytes, or a count and one byte to repeat.
+priv fn runs_of_bytes(s: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() && out.len() < most {
+        let n = s[i].to_u64()
+        i += 1
+        if n < 128 { for k in i..std.num.min(s.len(), i + n + 1) { out.push(s[k]) }; i += n + 1 }
+        else if n > 128 && i < s.len() { for _ in 0..257 - n { out.push(s[i]) }; i += 1 }
+    }
+    out
+}

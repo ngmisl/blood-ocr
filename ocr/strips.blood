@@ -145,6 +145,7 @@ priv fn find_strips(ink: Ink) -> Strips {
     if size == 0 { return Strips { list: [], of_blob } }
     let ids: Vec<u32> = []
     for i in 0..n { if is_letter(ink.blobs[i], size) { ids.push(i.to_u32()) } }
+    if ids.len() > MOST_ON_PAGE { return Strips { list: [], of_blob } }
     ids.sort_by { (a: u32, b: u32) -> Ordering => ink.blobs[a.to_u64()].x0.cmp(ink.blobs[b.to_u64()].x0) }
     let up: Vec<u32> = []
     for i in 0..n { up.push(i.to_u32()) }
@@ -244,12 +245,17 @@ priv fn seen_at(s: Strip, x: f64) -> Strip { let d = std.f64.round(drop_at(s, st
 /// Pieces of one line that the letters alone didn't bring together.
 priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, grid: Cells, signs: bool) {
     let again = true
+    // How far up and down each one reaches: most pairs are far apart, and there can be millions of them.
+    let spans: Vec<(i64, i64)> = []
+    for s in list { spans.push(span_of(s)) }
+    let near = 2 * ink.size
     while again {
         again = false
         let a: u64 = 0
         while a < list.len() {
             let b = a + 1
             while b < list.len() {
+                if spans[b].0 > spans[a].1 + near || spans[a].0 > spans[b].1 + near || list[b].x0 > list[a].x1 + near || list[a].x0 > list[b].x1 + near || list[a].letters + list[b].letters > MOST_LETTERS { b += 1; continue }
                 // Where they meet.
                 let x = (std.num.min(list[a].x1, list[b].x1) + std.num.max(list[a].x0, list[b].x0)).to_f64() / 2.0
                 let (p, q) = (seen_at(list[a], x), seen_at(list[b], x))
@@ -268,16 +274,32 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, g
                     for i in more { groups[a].push(i) }
                     list[a] = measure(ink, groups[a])
                     let end = list.len() - 1
+                    spans[a] = span_of(list[a])
                     list.swap(b, end)
                     groups.swap(b, end)
+                    spans.swap(b, end)
                     list.truncate(end)
                     groups.truncate(end)
+                    spans.truncate(end)
                     again = true
                 } else { b += 1 }
             }
             a += 1
         }
     }
+}
+
+/// A full page of a newspaper has some twenty thousand letters. What has many more is noise.
+priv const MOST_ON_PAGE: u64 = 60_000
+
+/// No line has more letters. In noise everything hangs together.
+priv const MOST_LETTERS: u64 = 600
+
+/// The highest and the lowest row that a strip reaches, bent as it may be.
+priv fn span_of(s: Strip) -> (i64, i64) {
+    let (lo, hi) = (s.y0, s.y1)
+    for x in [s.x0.to_f64(), s.mid, s.x1.to_f64()] { let t = seen_at(s, x); lo = std.num.min(lo, t.y0); hi = std.num.max(hi, t.y1) }
+    (lo, hi)
 }
 
 /// Is no other line nearer to the lower one of the two, a sign? Between two lines it can hang over the next.
@@ -335,14 +357,15 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
     let size = ink.size
     // As the letters alone have it: a piece that grows with its dots would reach for those of the next line.
     let first: Vec<Strip> = []
-    for s in list { first.push(s) }
+    let spans: Vec<(i64, i64)> = []
+    for s in list { first.push(s); spans.push(span_of(s)) }
     for i in 0..ink.blobs.len() {
         let b = ink.blobs[i]
         if of_blob[i] != NO_STRIP || b.area < 3 || high(b) > 2 * size || wide(b) > 4 * size { continue }
         if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
         for s in 0..first.len() {
-            if first[s].pic != ink.pic[i] { continue }
+            if first[s].pic != ink.pic[i] || spans[s].0 > b.y1 + 3 * size || spans[s].1 < b.y0 - 3 * size { continue }
             let t = seen_at(first[s], (b.x0 + b.x1).to_f64() / 2.0)
             let high = t.y1 - t.y0
             let side = std.num.max(0, -meet(b.x0, b.x1, t.x0, t.x1))

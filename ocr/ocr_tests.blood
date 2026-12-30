@@ -1,0 +1,104 @@
+namespace ocr
+
+/// A piece of a page: its words, where it begins and ends, and where its letters stand.
+priv fn at(text: str, x0: f64, x1: f64, base: f64) -> Piece {
+    let words: Vec<Token> = []
+    let right = false
+    for w in text.split(" ") { for c in w.chars() { right = right || c >= 0x621 && c <= 0x64a }; words.push(Token { text: w.clone(), sure: 95.0, known: true, x0, x1 }) }
+    Piece { words, x0, x1, base, size: 30.0, right }
+}
+
+priv fn page(move pieces: Vec<Piece>) -> Page { Page { pieces, w: 1000.0, h: 1400.0, slant: 0.0, quarters: 0, rules: [] } }
+
+test "two columns are read one after the other" {
+    let list: Vec<Piece> = [at("The old harbour", 50.0, 300.0, 60.0)]
+    for i in 0..5 {
+        let y = 120.0 + 40.0 * i.to_f64()
+        list.push(at("left column line number $i", 50.0, 450.0, y))
+        list.push(at("right column line number $i", 520.0, 920.0, y))
+    }
+    let t = page_text(page(list), false)
+    let (l, r) = (t.find("left column line number 4") ?? 0, t.find("right column line number 0") ?? 0)
+    assert t.starts_with("The old harbour")
+    assert l > 0 && r > l
+    assert !t.contains("|")
+}
+
+test "columns whose lines are not level" {
+    let list: Vec<Piece> = []
+    for i in 0..5 {
+        list.push(at("left column line number $i", 50.0, 450.0, 120.0 + 40.0 * i.to_f64()))
+        list.push(at("right column line number $i", 520.0, 920.0, 140.0 + 40.0 * i.to_f64()))
+    }
+    let t = page_text(page(list), false)
+    assert (t.find("left column line number 4") ?? 0) < (t.find("right column line number 0") ?? 0)
+}
+
+test "a table is read row by row, with a bar between the cells" {
+    let list: Vec<Piece> = []
+    for i in 0..4 {
+        let y = 120.0 + 50.0 * i.to_f64()
+        list.push(at("Item $i", 50.0, 160.0, y))
+        list.push(at("${i + 1}2", 400.0, 440.0, y))
+        list.push(at("${i + 5}10.00", 700.0, 800.0, y))
+    }
+    let t = page_text(page(list), false)
+    assert t.contains("Item 0 | 12 | 510.00\nItem 1 | 22 | 610.00\n")
+}
+
+test "an Arabic table begins at the right" {
+    let list: Vec<Piece> = []
+    for i in 0..4 {
+        let y = 120.0 + 50.0 * i.to_f64()
+        list.push(at("دهان أبيض", 700.0, 850.0, y))
+        list.push(at("${i + 1}2", 400.0, 440.0, y))
+        list.push(at("${i + 5}10.00", 50.0, 160.0, y))
+    }
+    let t = page_text(page(list), false)
+    assert t.contains("دهان أبيض | 12 | 510.00\n")
+}
+
+test "doubtful words are marked, and a line that could not be read says so" {
+    let p = at("due 30 days", 50.0, 200.0, 100.0)
+    p.words[1].sure = 40.0
+    let lost = unread(Strip { x0: 50, x1: 600, y0: 170, y1: 200, base: 195, letters: 20, mid: 0.0, tilt: 0.0, sag: 0.0 })
+    let q = page([p, lost])
+    assert page_text(q, true).contains("due 30[?] days\n\n[?]")
+    assert !page_text(q, false).contains("[?]")
+}
+
+test "amounts with a gap at the comma or the point become one" {
+    let p = at("500, 842.00 and 4,917. 20 in 2026, 14 of them", 0.0, 1.0, 0.0)
+    join_amounts(mut p.words)
+    let t = ""
+    for w in p.words { t.push(w.text); t.push(" ") }
+    assert t.trim() == "500,842.00 and 4,917.20 in 2026, 14 of them"
+}
+
+/// The codes of fax machines: no two may begin alike, or a line could be read in two ways.
+test "every code of a run is told from the others" {
+    for table in ["$WHITE_RUNS$LONG_RUNS", "$BLACK_RUNS$LONG_RUNS"] {
+        let codes: Vec<str> = []
+        let i: u64 = 0
+        for p in table.split(" ") { if p.is_empty() { continue }; if i % 2 == 1 { codes.push(p.clone()) }; i += 1 }
+        assert codes.len() == 104
+        for a in 0..codes.len() { for b in 0..codes.len() { assert a == b || !codes[a].starts_with(codes[b]) } }
+    }
+}
+
+test "a small Group 4 picture" {
+    // Eight points wide: a white line, one with points 2 and 3 black, the same again, then the end:
+    // V0 | H, white 2, black 2, V0 | V0 V0 V0 | end of page
+    let data: [u8; 5] = [0b1001_0111, 0b1111_1100, 0, 0b0100_0000, 0b0000_0100]
+    for h in [0u64, 3] {
+        match read_fax(data, Fax { w: 8, h, k: -1 }) {
+            .None => { assert false },
+            .Some(o) => {
+                assert o.whole && o.g.h == 3 && o.g.px.len() == 24
+                for i in 0..24u64 { assert (o.g.px[i] == 0) == (i == 10 || i == 11 || i == 18 || i == 19) }
+            },
+        }
+    }
+    // Cut off after the second line: the rest is white, and it says so.
+    match read_fax(data[0..1], Fax { w: 8, h: 40, k: -1 }) { .None => { assert false }, .Some(o) => { assert !o.whole && o.g.px.len() == 320 } }
+}
