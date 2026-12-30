@@ -263,7 +263,7 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, g
                 let (from, to) = (std.num.min(p.x1, q.x1), std.num.max(p.x0, q.x0))
                 // What grows much higher by it is no line.
                 let same = p.pic == q.pic && (std.num.max(p.y1, q.y1) - std.num.min(p.y0, q.y0)) * 10 <= 15 * std.num.max(hp, hq)
-                if same && (sign || inside || level && gap * 10 <= GAP * ink.size && !rule_between(ink, from, to, y) && !gutter(grid, from, to, y)) {
+                if same && (sign && nearest(list, a, b, x) || inside || level && gap * 10 <= GAP * ink.size && !rule_between(ink, from, to, y) && !gutter(grid, from, to, y)) {
                     let more = std.mem.take(mut groups[b])
                     for i in more { groups[a].push(i) }
                     list[a] = measure(ink, groups[a])
@@ -278,6 +278,19 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, g
             a += 1
         }
     }
+}
+
+/// Is no other line nearer to the lower one of the two, a sign? Between two lines it can hang over the next.
+priv fn nearest(list: [Strip], a: u64, b: u64, x: f64) -> bool {
+    let (p, q) = (seen_at(list[a], x), seen_at(list[b], x))
+    let (sign, line) = if p.y1 - p.y0 < q.y1 - q.y0 { (p, q) } else { (q, p) }
+    let off = -meet(sign.y0, sign.y1, line.y0, line.y1)
+    for k in 0..list.len() {
+        if k == a || k == b || list[k].letters <= 2 || meet(list[k].x0, list[k].x1, sign.x0, sign.x1) <= 0 { continue }
+        let o = seen_at(list[k], x)
+        if (o.y1 - o.y0) * 6 > (sign.y1 - sign.y0) * 10 && -meet(sign.y0, sign.y1, o.y0, o.y1) < off { return false }
+    }
+    true
 }
 
 /// Two lines that a comma or a bracket holds together become two pieces again.

@@ -256,12 +256,31 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64) -> Option<Piece> {
         let m = most_used(r, parts, first)
         for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(parts, read_with(r, p, i, m, room)) } }
     }
-    if parts.is_empty() { return .None }
+    // Something from the line above or below may stand in the way.
+    let lost = like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0)
+    if lost && part_sure(parts) < BAD {
+        for m in 0..r.models.len() { for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
+            let new = read_with(r, p, i, m, room)
+            if part_sure(new) > part_sure(parts) { parts = new }
+        } }
+    }
+    if parts.is_empty() { return if lost { .Some(unread(s)) } else { .None } }
     let right = votes_right(r, parts)
     let out = tokens_of(r, parts, right)
-    if out.is_empty() || !plausible(p, s, out) { return .None }
+    if out.is_empty() || !plausible(p, s, out) { return if lost { .Some(unread(s)) } else { .None } }
     join_amounts(mut out)
     .Some(Piece { words: out, x0: s.x0.to_f64(), x1: s.x1.to_f64(), base: s.base.to_f64(), size: (s.y1 - s.y0).to_f64(), right })
+}
+
+/// Below this, a whole line is not read.
+priv const BAD: f64 = 65.0
+
+priv fn part_sure(parts: [Part]) -> f64 { let w: Vec<Word> = []; for t in parts { w.push(t.word.clone()) }; mean_sure(w) }
+
+/// Looks like a line of text, but no model can read it. It says so instead of being left out.
+priv fn unread(s: Strip) -> Piece {
+    let gap = Token { text: "", sure: 0.0, known: false, x0: s.x0.to_f64(), x1: s.x1.to_f64() }
+    Piece { words: [gap], x0: s.x0.to_f64(), x1: s.x1.to_f64(), base: s.base.to_f64(), size: (s.y1 - s.y0).to_f64(), right: false }
 }
 
 /// `4,917. 20` and `500, 842.00` are one amount each: letters of a fixed width leave wide gaps at the points.
