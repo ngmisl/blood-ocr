@@ -118,7 +118,30 @@ priv fn read_odds(m: Model, o: Odds, step: f64) -> Vec<Word> {
         }
         for k in 0..3 { if s.fresh[k] is .Some(w) { offer(mut s, 3 + k, w) } }
     }
-    cut_words(s, m, best_way(s), o.w, step)
+    let out = cut_words(s, m, best_way(s), o.w, step)
+    for i in 0..out.len() { mend_end(m, mut out[i]) }
+    out
+}
+
+/// The last letter of an Arabic word and what it is mistaken for: the comma (the model knows no Arabic one),
+/// and letters that differ by their dots. Only where the list has the other word, and not this one.
+priv const LIKE_ENDS: [(str, str); 4] = [("ء", ","), ("ه", "ة"), ("ى", "ي"), ("أ", "ا")]
+
+priv fn mend_end(m: Model, mut w: Word) {
+    if w.known || w.letters.len() < 3 { return }
+    // The letters stand as in the picture, so the last one of the word is on the left.
+    let (a, b) = (0u64, w.letters.len())
+    while a < b && !(m.letters[w.letters[a].to_u64()].turn is .Right) { a += 1 }
+    while b > a && !(m.letters[w.letters[b - 1].to_u64()].turn is .Right) { b -= 1 }
+    if b - a < 3 || is_listed(m.books.words, w.letters, a, b) { return }
+    for (is, other) in LIKE_ENDS {
+        if m.letters[w.letters[a].to_u64()].text != is { continue }
+        let id = match m.letters.find_index({ l => l.text == other }) { .Some(i) => i.to_u32(), .None => { return } }
+        let new = w.letters.clone()
+        new[a] = id
+        if is_listed(m.books.words, new, if other == "," { a + 1 } else { a }, b) { w.letters = new; w.known = true }
+        return
+    }
 }
 
 priv fn rank_codes(mut s: Search, row: [f32]) {

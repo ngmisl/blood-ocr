@@ -51,6 +51,45 @@ test "Arabic, with numbers in it" {
     }
 }
 
+priv const SMALL: str = "تفتح المكتبة أبوابها يوميا من الساعة الثامنة صباحا حتى التاسعة مساء.
+
+يمكن استعارة خمسة كتب لمدة أسبوعين, ويجب تجديد البطاقة كل سنة.
+
+للاستفسار اتصلوا بمكتب الاستقبال أو اكتبوا إلينا عبر الموقع.
+"
+
+test "small Arabic letters on a screen keep their dots" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("small.png")?.replace("[?]", ""); assert t == SMALL } }
+
+/// Four messages, dark green and grey on black, or white on blue and black on grey.
+priv fn holds_the_chat(t: str) -> bool {
+    t.contains("هل وصلت الطلبية إلى المخزن؟") && t.contains("9:14") && t.contains("وصلت أمس مع الفاتورة رقم 20417 9:16\n")
+        && t.contains("نحتاج أربعين كرسيا قبل يوم الخميس 9:21\n") && t.contains("المبلغ الكامل 3720 درهم والتوصيل مجاني 10:05\n")
+}
+test "a chat on a dark screen" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("chat-dark.png")?; assert holds_the_chat(t) } }
+test "a chat with white letters on blue" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("chat-light.png")?; assert holds_the_chat(t) } }
+
+test "letters that nobody sees on a dark screen are left out" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let r = ocr.Reader.built_in([.English, .Arabic])?
+        let o = ocr.open_picture(std.sys.Fs.read("samples/letter.png")?, 0)?
+        for i in 0..o.g.px.len() { o.g.px[i] = 20 + (255 - o.g.px[i]) / 10 }
+        let t = ocr.page_text(read_page_of(r, move o), false)
+        assert t == ""
+    }
+}
+
+test "only Arabic, and still the numbers" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let r = ocr.Reader.built_in([.Arabic])?
+        let p = read_page_of(r, ocr.open_picture(std.sys.Fs.read("samples/chat-dark.png")?, 0)?)
+        assert holds_the_chat(ocr.page_text(p, false))
+        // The word list has to go with the way the network spells.
+        let (known, all) = (0u64, 0u64)
+        for x in p.pieces { for w in x.words { all += 1; if w.known { known += 1 } } }
+        assert known * 10 > all * 6
+    }
+}
+
 test "English and Arabic on one page" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let t = text_of("both.png")?

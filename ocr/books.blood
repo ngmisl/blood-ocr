@@ -71,6 +71,16 @@ priv fn Book.follow(b: Book, node: i64, letter: u64, must_end: bool) -> Option<i
     .None
 }
 
+/// Are these letters, from `a` up to `z`, a word of the list?
+priv fn is_listed(b: Book, letters: [u32], a: u64, z: u64) -> bool {
+    let at = NOWHERE
+    for i in a..z {
+        let node = match b.after(at) { .Some(n) => n, .None => { return false } }
+        at = match b.follow(node, letters[i].to_u64(), i + 1 == z) { .Some(e) => e, .None => { return false } }
+    }
+    z > a
+}
+
 @derive(Eq, Copy)
 priv enum Which { None, Words, Numbers }
 

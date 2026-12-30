@@ -112,7 +112,7 @@ priv const CELL_GAP: f64 = 1.8
 pub const DOUBTFUL: f64 = 70.0
 pub const MARK: str = "[?]"
 
-/// May this word be wrong? Of the Arabic words that are in no list and read less surely than this, every fourth is.
+/// May this word be wrong? Of the Arabic words that are in no list and read less surely than this, every third is.
 pub fn Token.doubtful(t: Token) -> bool {
     if t.sure < DOUBTFUL { return true }
     if t.known || t.sure >= NEW_WORD { return false }
@@ -121,7 +121,7 @@ pub fn Token.doubtful(t: Token) -> bool {
     n >= 2
 }
 
-priv const NEW_WORD: f64 = 80.0
+priv const NEW_WORD: f64 = 85.0
 
 pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
     let out: Vec<Line> = []

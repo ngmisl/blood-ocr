@@ -76,10 +76,11 @@ priv const NO_STRIP: u32 = 0xFFFFFFFF
 
 priv fn meet(a0: i64, a1: i64, b0: i64, b1: i64) -> i64 { std.num.min(a1, b1) - std.num.max(a0, b0) }
 
+/// A frame around the text on a screen or a sign, or a side and the foot of one: large, with next to nothing in it.
+priv fn is_frame(b: Blob, size: i64) -> bool { high(b) > 2 * size && wide(b) > 4 * size && b.area * 10 < wide(b) * high(b) }
+
 priv fn is_letter(b: Blob, size: i64) -> bool {
     let (w, h) = (wide(b), high(b))
-    // A frame around the text, or a side and the foot of one: large, with next to nothing in it.
-    if h > 2 * size && w > 4 * size && b.area * 10 < w * h { return false }
     h * 10 >= size * 4 && h <= 6 * size && w <= 40 * h && !(w > 6 * h && h * 3 < size) && !(h * 2 > 5 * size && w * 8 < h)
 }
 
@@ -146,7 +147,7 @@ priv fn find_strips(ink: Ink, g: Gray, look: Look) -> Strips {
     let size = ink.size
     if size == 0 { return Strips { list: [], of_blob } }
     let ids: Vec<u32> = []
-    for i in 0..n { if is_letter(ink.blobs[i], size) { ids.push(i.to_u32()) } }
+    for i in 0..n { if is_letter(ink.blobs[i], size) && !(look.shades && is_frame(ink.blobs[i], size)) { ids.push(i.to_u32()) } }
     if ids.len() > MOST_ON_PAGE { return Strips { list: [], of_blob } }
     ids.sort_by { (a: u32, b: u32) -> Ordering => ink.blobs[a.to_u64()].x0.cmp(ink.blobs[b.to_u64()].x0) }
     let up: Vec<u32> = []

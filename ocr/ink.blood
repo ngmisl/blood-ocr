@@ -334,16 +334,17 @@ priv fn mark_pictures(mut ink: Ink, g: Gray) -> Spots {
 }
 
 /// Turns light letters on dark ground, as in the head of many tables, into dark ones on light ground.
-priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
+priv fn turn_dark_areas(mut g: Gray, size: i64, shades: bool) -> bool {
     let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return false } }
     let t = tiles.t
     let any = false
-    // Dark ground first, then what is less dark, as white on blue or on green.
-    for share in [60u32, 78] { if turn_areas(mut g, tiles, size, share) { any = true } }
+    if turn_areas(mut g, tiles, size, 60, shades) { any = true }
+    // Then what is less dark, as white on blue or on green. A scan in black and white has no such colours.
+    if shades && turn_areas(mut g, tiles, size, 78, true) { any = true }
     any
 }
 
-priv fn turn_areas(mut g: Gray, tiles: Tiles, size: i64, share: u32) -> bool {
+priv fn turn_areas(mut g: Gray, tiles: Tiles, size: i64, share: u32, round: bool) -> bool {
     let t = tiles.t
     let areas = areas_below(tiles, share)
     let coloured = share > 60
@@ -373,7 +374,7 @@ priv fn turn_areas(mut g: Gray, tiles: Tiles, size: i64, share: u32) -> bool {
         for v in 0..256 { sum += count[v]; if sum * 2 >= (y1 - y0) * (x1 - x0) { ground = v.to_u32(); break } }
         if coloured {
             if !light_on_ground(count, ground, light) || !even_rim(g, (x0, x1, y0, y1), ground, size) { continue }
-            turn_box(mut g, (x0, x1, y0, y1), ground, light)
+            turn_box(mut g, (x0, x1, y0, y1), ground, light, round)
             any = true
             continue
         }
@@ -384,7 +385,7 @@ priv fn turn_areas(mut g: Gray, tiles: Tiles, size: i64, share: u32) -> bool {
         // Dark ground reaches around the letters. Fat letters that run into each other have ragged edges.
         let edge = light * 45
         if row_mean(g, y0 + 1, x0, x1) * 100 > edge || row_mean(g, y1 - 2, x0, x1) * 100 > edge || column_mean(g, x0 + 1, y0, y1) * 100 > edge || column_mean(g, x1 - 2, y0, y1) * 100 > edge { continue }
-        turn_box(mut g, (x0, x1, y0, y1), ground, light)
+        turn_box(mut g, (x0, x1, y0, y1), ground, light, round)
         any = true
     }
     any
@@ -416,14 +417,14 @@ priv fn even_rim(g: Gray, box: (u64, u64, u64, u64), ground: u32, size: i64) -> 
 }
 
 /// Light letters on dark ground become dark ones on paper.
-priv fn turn_box(mut g: Gray, box: (u64, u64, u64, u64), ground: u32, light: u32) {
+priv fn turn_box(mut g: Gray, box: (u64, u64, u64, u64), ground: u32, light: u32, round: bool) {
     let (x0, x1, y0, y1) = box
     let edge = ground + (light - std.num.min(light, ground)) / 4
     for y in y0..y1 {
         // Paper outside a round corner stays paper.
         let (a, b) = (x0, x1)
-        while a < x1 && g.px[y * g.w + a].to_u32() > edge { a += 1 }
-        while b > a && g.px[y * g.w + b - 1].to_u32() > edge { b -= 1 }
+        while round && a < x1 && g.px[y * g.w + a].to_u32() > edge { a += 1 }
+        while round && b > a && g.px[y * g.w + b - 1].to_u32() > edge { b -= 1 }
         for x in x0..x1 {
             let i = y * g.w + x
             let p = g.px[i].to_u32()

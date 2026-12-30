@@ -5,9 +5,10 @@ They keep their own terms; the licence of this project does not change them.
 ## Tesseract
 
 - The trained models for English and Arabic are the files `eng.traineddata` and `ara.traineddata` of
-  [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), tag 4.1.0. The models
-  themselves are unchanged: `tools/pack_models.py` checks their checksums and packs them into the source
-  files `ocr/model_eng.blood` and `ocr/model_ara.blood`, so that nothing has to be installed.
+  [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), tag 4.1.0. `tools/pack_models.py` checks
+  their checksums and packs them into the source files `ocr/model_eng.blood` and `ocr/model_ara.blood`, so that
+  nothing has to be installed. The English one is unchanged. In the Arabic one the network is unchanged, but
+  every word of its word list is turned around, because the network spells the other way.
 - In `ocr/`, `model.blood`, `network.blood`, `noise.blood`, `books.blood`, `search.blood` and parts of `picture.blood`
   and `line.blood` follow [Tesseract](https://github.com/tesseract-ocr/tesseract) 5: the file format, the
   layers of the network, the search for the best reading and the rules for words and numbers. They are

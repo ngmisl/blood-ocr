@@ -99,7 +99,7 @@ priv fn lay_flat(move g: Gray) -> Sheet {
     let slant = slant_of(ink)
     let fresh = true
     if std.f64.abs(slant) >= 0.08 { page = turn_back(page, slant); fresh = false } else { slant = 0.0 }
-    if turn_dark_areas(mut page, ink.size) { fresh = false }
+    if turn_dark_areas(mut page, ink.size, look.shades) { fresh = false }
     if !fresh { ink = collect(page.w, page.h, find_ink(page)); spots = mark_pictures(mut ink, page) }
     let clean = ink_without_rules(ink, spots)
     let strips = find_strips(clean, page, look)
@@ -622,16 +622,17 @@ priv fn only_looks_arabic(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64)
 
 /// Where an Arabic word is hard to read, the English model finds a short one of its own, and is not very sure of it.
 priv fn only_looks_latin(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64) -> bool {
-    let (was, here, there, latin): (bool, Vec<Word>, Vec<Word>, bool) = (false, [], [], false)
+    let (was, here, there, latin, listed): (bool, Vec<Word>, Vec<Word>, bool, bool) = (false, [], [], false, true)
     for t in old { here.push(t.word.clone()); was = was || has_right(r.models[t.model], t.word) }
     for t in new {
         let mid = (t.word.left + t.word.right) / 2.0
         if mid <= lo || mid >= hi { continue }
         there.push(t.word.clone())
         latin = latin || has_left(r.models[t.model], t.word)
+        listed = listed && t.word.known
     }
     let sure = mean_sure(there)
-    was && latin && sure < SURELY_LATIN && sure < mean_sure(here) + 30.0
+    was && latin && sure < SURELY_LATIN && !(listed && sure > mean_sure(here) + 30.0)
 }
 
 /// Latin words in Arabic lines that are really there are read this surely or more.

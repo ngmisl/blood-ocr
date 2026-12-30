@@ -1,6 +1,6 @@
 /// Tesseract's trained model for English, `eng.traineddata` of tessdata_fast 4.1.0, unchanged but
 /// packed (zlib, base64) by `tools/pack_models.py`. Apache License 2.0, see THIRD_PARTY.md.
-/// SHA-256 of the file: 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
+/// SHA-256 of the original file: 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
 namespace ocr
 
 priv const ENG_SIZE: u64 = 4113088
