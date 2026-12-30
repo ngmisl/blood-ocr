@@ -337,30 +337,46 @@ priv fn mark_pictures(mut ink: Ink, g: Gray) -> Spots {
 priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
     let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return false } }
     let t = tiles.t
-    let areas = areas_below(tiles, 60)
+    let any = false
+    // Dark ground first, then what is less dark, as white on blue or on green.
+    for share in [60u32, 78] { if turn_areas(mut g, tiles, size, share) { any = true } }
+    any
+}
+
+priv fn turn_areas(mut g: Gray, tiles: Tiles, size: i64, share: u32) -> bool {
+    let t = tiles.t
+    let areas = areas_below(tiles, share)
+    let coloured = share > 60
     let any = false
     for a in areas.blobs {
         let (w, h) = (wide(a), high(a))
         if w * t.to_i64() < 3 * size || h * t.to_i64() * 10 < 16 * size || a.area * 10 < 6 * w * h { continue }
         let light = tiles.paper[a.y0.to_u64() * tiles.w + a.x0.to_u64()]
+        let near = share + 10
         let (x0, x1) = (a.x0.to_u64() * t, a.x1.to_u64() * t)
         let (y0, y1) = (a.y0.to_u64() * t, a.y1.to_u64() * t)
-        while y0 > 0 && y0 + t > a.y0.to_u64() * t && row_mean(g, y0 - 1, x0, x1) * 100 < light * 70 { y0 -= 1 }
-        while y1 < g.h && y1 < a.y1.to_u64() * t + t && row_mean(g, y1, x0, x1) * 100 < light * 70 { y1 += 1 }
-        while x0 > 0 && x0 + t > a.x0.to_u64() * t && column_mean(g, x0 - 1, y0, y1) * 100 < light * 70 { x0 -= 1 }
-        while x1 < g.w && x1 < a.x1.to_u64() * t + t && column_mean(g, x1, y0, y1) * 100 < light * 70 { x1 += 1 }
+        while y0 > 0 && y0 + t > a.y0.to_u64() * t && row_mean(g, y0 - 1, x0, x1) * 100 < light * near { y0 -= 1 }
+        while y1 < g.h && y1 < a.y1.to_u64() * t + t && row_mean(g, y1, x0, x1) * 100 < light * near { y1 += 1 }
+        while x0 > 0 && x0 + t > a.x0.to_u64() * t && column_mean(g, x0 - 1, y0, y1) * 100 < light * near { x0 -= 1 }
+        while x1 < g.w && x1 < a.x1.to_u64() * t + t && column_mean(g, x1, y0, y1) * 100 < light * near { x1 += 1 }
         // A tile at the edge may hold some paper.
         for _ in 0..t {
             if y1 - y0 < 2 * t || x1 - x0 < 2 * t { break }
-            if row_mean(g, y0, x0, x1) * 100 >= light * 70 { y0 += 1 }
-            if row_mean(g, y1 - 1, x0, x1) * 100 >= light * 70 { y1 -= 1 }
-            if column_mean(g, x0, y0, y1) * 100 >= light * 70 { x0 += 1 }
-            if column_mean(g, x1 - 1, y0, y1) * 100 >= light * 70 { x1 -= 1 }
+            if row_mean(g, y0, x0, x1) * 100 >= light * near { y0 += 1 }
+            if row_mean(g, y1 - 1, x0, x1) * 100 >= light * near { y1 -= 1 }
+            if column_mean(g, x0, y0, y1) * 100 >= light * near { x0 += 1 }
+            if column_mean(g, x1 - 1, y0, y1) * 100 >= light * near { x1 -= 1 }
         }
         let count = Vec.filled(256, 0u64)
         for y in y0..y1 { for x in x0..x1 { count[g.px[y * g.w + x].to_u64()] += 1 } }
         let (ground, sum) = (0u32, 0u64)
         for v in 0..256 { sum += count[v]; if sum * 2 >= (y1 - y0) * (x1 - x0) { ground = v.to_u32(); break } }
+        if coloured {
+            if !light_on_ground(count, ground, light) || !even_rim(g, (x0, x1, y0, y1), ground, size) { continue }
+            turn_box(mut g, (x0, x1, y0, y1), ground, light)
+            any = true
+            continue
+        }
         // Small bold letters make dark tiles too, but no dark ground that most of the area consists of.
         let deep: u64 = 0
         for v in 0..256 { if v * 100 < light.to_u64() * 60 { deep += count[v] } }
@@ -368,14 +384,52 @@ priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
         // Dark ground reaches around the letters. Fat letters that run into each other have ragged edges.
         let edge = light * 45
         if row_mean(g, y0 + 1, x0, x1) * 100 > edge || row_mean(g, y1 - 2, x0, x1) * 100 > edge || column_mean(g, x0 + 1, y0, y1) * 100 > edge || column_mean(g, x1 - 2, y0, y1) * 100 > edge { continue }
-        for y in y0..y1 { for x in x0..x1 {
-            let i = y * g.w + x
-            let p = g.px[i].to_u32()
-            g.px[i] = if p <= ground { light.to_u8() } else { (light - std.num.min(light, p - ground)).to_u8() }
-        } }
+        turn_box(mut g, (x0, x1, y0, y1), ground, light)
         any = true
     }
     any
+}
+
+/// Is it one even colour with lighter letters on it? Dark letters in a shadow are none, nor are photos.
+priv fn light_on_ground(count: [u64], ground: u32, light: u32) -> bool {
+    if ground * 100 >= light * 75 { return false }
+    let (even, above, below, all) = (0u64, 0u64, 0u64, 0u64)
+    let (high, low) = (ground + (light - ground) * 4 / 10, ground * 3 / 4)
+    for v in 0..256 {
+        let u = v.to_u32()
+        all += count[v]
+        if u + 12 >= ground && u <= ground + 12 { even += count[v] } else if u > high { above += count[v] } else if u < low { below += count[v] }
+    }
+    even * 100 >= all * 60 && above * 100 >= all * 2 && above * 100 <= all * 35 && below * 5 <= above
+}
+
+/// The ground reaches around the letters. Speech bubbles have round corners: only the middle of each side counts.
+priv fn even_rim(g: Gray, box: (u64, u64, u64, u64), ground: u32, size: i64) -> bool {
+    let (x0, x1, y0, y1) = box
+    let (w, h) = (x1 - x0, y1 - y0)
+    if w < 8 || h < 8 { return false }
+    let most = ground + ground / 7 + 6
+    let side = std.num.min(h, w) / 8
+    let (inner, a, b, c, d) = (std.num.max(1, std.num.min(side, size.to_u64())), x0 + w / 4, x1 - w / 4, y0 + h / 4, y1 - h / 4)
+    let top = 1 + inner / 4
+    row_mean(g, y0 + top, a, b) <= most && row_mean(g, y1 - 1 - top, a, b) <= most && column_mean(g, x0 + inner, c, d) <= most && column_mean(g, x1 - 1 - inner, c, d) <= most
+}
+
+/// Light letters on dark ground become dark ones on paper.
+priv fn turn_box(mut g: Gray, box: (u64, u64, u64, u64), ground: u32, light: u32) {
+    let (x0, x1, y0, y1) = box
+    let edge = ground + (light - std.num.min(light, ground)) / 4
+    for y in y0..y1 {
+        // Paper outside a round corner stays paper.
+        let (a, b) = (x0, x1)
+        while a < x1 && g.px[y * g.w + a].to_u32() > edge { a += 1 }
+        while b > a && g.px[y * g.w + b - 1].to_u32() > edge { b -= 1 }
+        for x in x0..x1 {
+            let i = y * g.w + x
+            let p = g.px[i].to_u32()
+            g.px[i] = if p <= ground || x < a || x >= b { light.to_u8() } else { (light - std.num.min(light, p - ground)).to_u8() }
+        }
+    }
 }
 
 priv fn row_mean(g: Gray, y: u64, x0: u64, x1: u64) -> u32 { let s: u64 = 0; for x in x0..x1 { s += g.px[y * g.w + x].to_u64() }; (s / (x1 - x0)).to_u32() }

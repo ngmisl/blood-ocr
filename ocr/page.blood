@@ -6,13 +6,15 @@ pub struct Reader {
     models: Vec<Model>,
     /// Does the model know letters that are read from the right?
     right: Vec<bool>,
+    /// This model is only asked for numbers.
+    numbers: Option<u64>,
     curves: Curves,
 }
 
 pub fn Reader.new(move models: Vec<Model>) -> Reader {
     let right: Vec<bool> = []
     for m in models { let any = false; for l in m.letters { any = any || l.turn is .Right }; right.push(any) }
-    Reader { models, right, curves: curves() }
+    Reader { models, right, numbers: .None, curves: curves() }
 }
 
 /// The languages whose models are built in.
@@ -20,12 +22,20 @@ pub fn Reader.new(move models: Vec<Model>) -> Reader {
 pub enum Language { English, Arabic }
 
 /// Reads with the models that are built in. With several languages, every page and every doubtful
-/// word is tried with each of them.
+/// word is tried with each of them. The Arabic model often drops digits, so numbers are read with the
+/// English one even where only Arabic is asked for.
 pub fn Reader.built_in(languages: [Language]) -> Reader fails { BadModel } {
     let models: Vec<Model> = []
     for l in languages { models.push(match l { .English => unpack(ENG, ENG_SIZE)?, .Arabic => unpack(ARA, ARA_SIZE)? }) }
-    Reader.new(models)
+    let alone = !languages.is_empty()
+    for l in languages { alone = alone && l == .Arabic }
+    if alone { models.push(unpack(ENG, ENG_SIZE)?) }
+    let r = Reader.new(models)
+    if alone { r.numbers = .Some(r.models.len() - 1) }
+    r
 }
+
+priv fn only_numbers(r: Reader, m: u64) -> bool { match r.numbers { .Some(n) => n == m, .None => false } }
 
 priv fn unpack(packed: str, size: u64) -> Model fails { BadModel } {
     let data = try {
@@ -83,6 +93,7 @@ priv struct Sheet { g: Gray, ink: Ink, strips: Strips, slant: f64, pictures: Vec
 
 priv fn lay_flat(move g: Gray) -> Sheet {
     let page = g
+    let look = look_of(page)
     let ink = collect(page.w, page.h, find_ink(page))
     let spots = mark_pictures(mut ink, page)
     let slant = slant_of(ink)
@@ -91,18 +102,81 @@ priv fn lay_flat(move g: Gray) -> Sheet {
     if turn_dark_areas(mut page, ink.size) { fresh = false }
     if !fresh { ink = collect(page.w, page.h, find_ink(page)); spots = mark_pictures(mut ink, page) }
     let clean = ink_without_rules(ink, spots)
-    let strips = find_strips(clean)
+    let strips = find_strips(clean, page, look)
     let pictures: Vec<Zone> = []
     for z in spots.zones { pictures.push(z) }
     Sheet { g: page, ink: clean, strips, slant, pictures }
+}
+
+/// `shades`: more than black and white, which only a scanner makes. `even`: large areas of exactly one
+/// brightness, as on a screen and never on a photo.
+@derive(Copy)
+priv struct Look { shades: bool, even: bool }
+
+priv fn look_of(g: Gray) -> Look {
+    let count = Vec.filled(258, 0u64)
+    for p in g.px { count[p.to_u64() + 1] += 1 }
+    let (grey, most) = (0u64, 0u64)
+    for v in 1..257 {
+        if v > 41 && v < 216 { grey += count[v] }
+        most = std.num.max(most, count[v - 1] + count[v] + count[v + 1])
+    }
+    Look { shades: grey * 400 > g.px.len(), even: most * 5 > g.px.len() }
+}
+
+/// Is at least half of the picture darker than a middle grey?
+priv fn is_dark(g: Gray) -> bool {
+    let (dark, n) = (0u64, 0u64)
+    let i: u64 = 0
+    while i < g.px.len() { if g.px[i] < 128 { dark += 1 }; n += 1; i += 7 }
+    dark * 2 >= n
+}
+
+/// Are most lines lighter than what is around them?
+priv fn mostly_light(p: Sheet) -> bool {
+    let (light, all) = (0i64, 0i64)
+    for s in p.strips.list {
+        // A dark board can pass for a picture, so these count as well.
+        if (s.y1 - s.y0) * 10 < 6 * p.ink.size || s.y1 - s.y0 > 4 * p.ink.size { continue }
+        let count = Vec.filled(256, 0u64)
+        let n: u64 = 0
+        for y in std.num.max(0, s.y0)..std.num.min(s.y1, p.g.h.to_i64()) { for x in std.num.max(0, s.x0)..std.num.min(s.x1, p.g.w.to_i64()) { count[p.g.px[y.to_u64() * p.g.w + x.to_u64()].to_u64()] += 1; n += 1 } }
+        if n == 0 { continue }
+        // The darkest, the usual and the lightest: the letters are the smaller part.
+        let (lo, mid, hi, sum) = (0u64, 0u64, 0u64, 0u64)
+        for v in 0..256 {
+            if sum * 50 < n { lo = v }
+            if sum * 2 < n { mid = v }
+            if sum * 50 < n * 49 { hi = v }
+            sum += count[v]
+        }
+        let wide = s.x1 - s.x0
+        all += wide
+        if mid - lo < hi - mid { light += wide }
+    }
+    light * 2 > all
+}
+
+priv fn negative(g: Gray) -> Gray {
+    let px = Vec.with_capacity<u8>(g.px.len())
+    for p in g.px { px.push(255 - p) }
+    Gray { w: g.w, h: g.h, px }
 }
 
 pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     if g.w < 8 || g.h < 8 || r.models.is_empty() { return Page { pieces: [], w: g.w.to_f64(), h: g.h.to_f64(), slant: 0.0, quarters: 0, rules: [] } }
     // The page as it came: turned the right way it may be askew by another angle.
     let turned = Gray { w: g.w, h: g.h, px: g.px.clone() }
+    let dark = is_dark(g)
     let page = lay_flat(g)
     let (first, sure, long) = which_model(r, page)
+    // Light letters on a dark screen, or white paper on a dark table? What reads better.
+    if dark {
+        let light = lay_flat(negative(turned))
+        let (m, s, l) = which_model(r, light)
+        // Letters that look like holes in their surroundings are cut badly, even if they can just be read.
+        if worth(s, l) > worth(sure, long) || (s + 8.0 > sure && mostly_light(page)) { page = light; first = m; sure = s; long = l; turned = negative(turned) }
+    }
     let quarters: u64 = 0
     if sure < LYING || long < SHORT {
         let best = worth(sure, long)
@@ -127,6 +201,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, false) })
         for k in 0..again.len() { found[again[k]] = new[k].clone() }
     }
+    if r.right[first] && has_arabic(found) { say_what_is_missing(mut found, page) }
     for p in found { if p is .Some(x) { pieces.push(x.clone()) } }
     if only_noise(pieces, ids.len()) { pieces = [] }
     let rules: Vec<Rule> = []
@@ -140,6 +215,29 @@ priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
     for p in pieces { for t in p.words { let l = letters_long(t.text); sum += t.sure * l.to_f64(); n += l } }
     n < 2 * tried + 4 && sum < DOUBTFUL * n.to_f64()
 }
+
+/// The digits from 2 to 9 as they are written in Egypt and Saudi Arabia are in neither model. What stands next to
+/// Arabic text and cannot be read gets a mark, and so does what only looks like a Latin word.
+priv fn say_what_is_missing(mut found: Vec<Option<Piece>>, p: Sheet) {
+    let rows: Vec<(f64, f64)> = []
+    for f in found { if f is .Some(x) { if x.right { rows.push((x.base, x.size)) } } }
+    for i in 0..found.len() {
+        let s = p.strips.list[i]
+        match found[i].take() {
+            .Some(x) => {
+                for k in 0..x.words.len() { if !x.words[k].known && x.words[k].sure < 88.0 && any_latin(x.words[k].text) { x.words[k].sure = std.f64.min(x.words[k].sure, 60.0) } }
+                found[i] = .Some(x)
+            },
+            .None => {
+                if !like_text(p, s) || s.letters < 2 || s.x1 - s.x0 < s.y1 - s.y0 { continue }
+                let beside = rows.any({ a => std.f64.abs(a.0 - s.base.to_f64()) * 2.0 < a.1 })
+                if beside { found[i] = .Some(unread(s)) }
+            },
+        }
+    }
+}
+
+priv fn any_latin(s: str) -> bool { for c in std.bytes.of_str(s) { if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return true } }; false }
 
 /// At least two sure words of three Arabic letters or more.
 priv fn has_arabic(found: [Option<Piece>]) -> bool {
@@ -204,6 +302,7 @@ priv fn which_model(r: Reader, p: Sheet) -> (u64, f64, f64) needs { std.tasks.Ta
     ids.truncate(SAMPLE)
     let (best, top, long) = (0u64, -1.0f64, 0.0f64)
     for m in 0..r.models.len() {
+        if only_numbers(r, m) { continue }
         let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> (f64, f64) {
             let (g, _) = cut_out(p.g, p.ink, p.strips, i, room_for(r, m))
             let words = read_line(r.models[m], r.curves, g)
@@ -268,6 +367,8 @@ priv fn part_of(r: Reader, w: Word, model: u64) -> Part {
 
 priv fn has_right(m: Model, w: Word) -> bool { for l in w.letters { if m.letters[l.to_u64()].turn is .Right { return true } }; false }
 
+priv fn has_left(m: Model, w: Word) -> bool { for l in w.letters { if m.letters[l.to_u64()].turn is .Left { return true } }; false }
+
 /// How much paper to leave above and below, as a share of the height. Below Arabic letters it is more.
 priv fn room_for(r: Reader, model: u64) -> (f64, f64) { if r.right[model] { (0.1, 0.2) } else { (0.1, 0.1) } }
 
@@ -284,12 +385,112 @@ priv fn read_with(r: Reader, p: Sheet, i: u64, model: u64, room: (f64, f64)) -> 
     out
 }
 
+/// The Arabic model often drops digits and points, and the other one loses its way in an Arabic line.
+/// So the numbers in such a line are read once more, each on its own.
+priv fn numbers_alone(r: Reader, p: Sheet, i: u64, move old: Vec<Part>) -> Vec<Part> {
+    let other = match r.right.find_index({ x => !x }) { .Some(m) => m, .None => { return old } }
+    let some = false
+    for t in old { some = some || (r.right[t.model] && has_right(r.models[t.model], t.word)) }
+    if !some && r.numbers is .None { return old }
+    let s = p.strips.list[i]
+    let whole: Option<(Gray, i64)> = .None
+    let out: Vec<Part> = []
+    let k: u64 = 0
+    while k < old.len() {
+        let j = k
+        let (digits, ahead) = (false, 0.0f64)
+        while j < old.len() && (old[j].doubt || maybe_time(r, old[j])) && !(r.right[old[j].model] && has_right(r.models[old[j].model], old[j].word)) {
+            digits = digits || has_digit(r.models[old[j].model], old[j].word)
+            if old[j].plain { ahead = 30.0 }
+            j += 1
+        }
+        if j == k { out.push(old[k].clone()); k += 1; continue }
+        let new: Vec<Part> = []
+        if digits {
+            if whole is .None { whole = .Some(cut_out(p.g, p.ink, p.strips, i, room_for(r, other))) }
+            if whole is .Some(c) {
+                // Halfway to the words on both sides.
+                let lo = if k == 0 { s.x0.to_f64() } else { (old[k - 1].word.right + old[k].word.left) / 2.0 }
+                let hi = if j == old.len() { s.x1.to_f64() } else { (old[j - 1].word.right + old[j].word.left) / 2.0 }
+                let from = std.num.max(0, std.f64.floor(lo).to_i64() - c.1)
+                let to = std.num.min(c.0.w.to_i64(), std.f64.ceil(hi).to_i64() - c.1)
+                if to > from + 2 {
+                    for w in read_line(r.models[other], r.curves, number_in(c.0, from.to_u64(), to.to_u64())) {
+                        let x = part_of(r, w, other)
+                        x.word.left += (c.1 + from).to_f64()
+                        x.word.right += (c.1 + from).to_f64()
+                        // With other margins the colon would only get lost again.
+                        if is_time(text_of(r.models[other], w, false)) { x.doubt = false }
+                        new.push(x)
+                    }
+                }
+            }
+        }
+        let (here, there): (Vec<Word>, Vec<Word>) = ([], [])
+        for t in old[k..j] { here.push(t.word.clone()) }
+        let (number, latin) = (false, false)
+        for t in new { there.push(t.word.clone()); number = number || has_digit(r.models[other], t.word); latin = latin || has_left(r.models[other], t.word) }
+        // Digits that neither model knows look like letters.
+        if latin && (r.numbers is .Some(_) || mean_sure(there) < SURELY_LATIN) { number = false }
+        let (was, now) = (letters_in(r, old[k..j]), letters_in(r, new))
+        // The models lose points and digits far more often than they invent them.
+        let better = if digits_of(was) == digits_of(now) { is_time(now) && !is_time(was) } else { digits_of(now).len() >= digits_of(was).len() && mean_sure(there) + ahead > mean_sure(here) }
+        if number && better { for t in new { out.push(t.clone()) } } else { for t in old[k..j] { out.push(t.clone()) } }
+        k = j
+    }
+    out
+}
+
+priv fn letters_in(r: Reader, parts: [Part]) -> str { let out = ""; for t in parts { out.push(text_of(r.models[t.model], t.word, false)) }; out }
+
+priv fn without_latin(r: Reader, parts: [Part]) -> Vec<Part> { let out: Vec<Part> = []; for t in parts { if !has_left(r.models[t.model], t.word) { out.push(t.clone()) } }; out }
+
+/// These columns of a line, cut down to the height of what stands there: the time in a chat is
+/// smaller than the words next to it.
+priv fn number_in(g: Gray, x0: u64, x1: u64) -> Gray {
+    let (dark, light) = (255u8, 0u8)
+    for y in 0..g.h { for x in x0..x1 { let p = g.px[y * g.w + x]; dark = std.num.min(dark, p); light = std.num.max(light, p) } }
+    let ink = light - (light - dark) / 3
+    let (top, foot) = (g.h, 0u64)
+    for y in 0..g.h { for x in x0..x1 { if g.px[y * g.w + x] < ink { top = std.num.min(top, y); foot = y + 1 } } }
+    if foot <= top { top = 0; foot = g.h }
+    let high = foot - top
+    let (above, below) = (high / 10 + 1, high / 5 + 1)
+    let px = Vec.with_capacity<u8>((x1 - x0) * (high + above + below))
+    for y in 0..high + above + below { for x in x0..x1 {
+        let at = y + top
+        px.push(if at < above || at - above >= g.h { light } else { g.px[(at - above) * g.w + x] })
+    } }
+    Gray { w: x1 - x0, h: high + above + below, px }
+}
+
+priv fn digits_of(s: str) -> str { let out = ""; for c in std.bytes.of_str(s) { if c >= '0' && c <= '9' { out.push("${c - '0'}") } }; out }
+
+/// Three or four digits: a time that has lost its colon?
+priv fn maybe_time(r: Reader, t: Part) -> bool {
+    let text = text_of(r.models[t.model], t.word, false)
+    let n = digits_of(text).len()
+    n == text.len() && (n == 3 || n == 4)
+}
+
+/// `7:05` or `19:30`, perhaps with a point or a comma after it.
+priv fn is_time(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let (from, to) = (0u64, b.len())
+    while from < to && (b[from] < '0' || b[from] > '9') { from += 1 }
+    while to > from && (b[to - 1] < '0' || b[to - 1] > '9') { to -= 1 }
+    let n = to - from
+    if n < 4 || n > 5 { return false }
+    for i in 0..n { let c = b[from + i]; if (i == n - 3) != (c == ':') || (i != n - 3 && (c < '0' || c > '9')) { return false } }
+    b[from + n - 2] < '6'
+}
+
 priv fn in_doubt(parts: [Part]) -> bool { for t in parts { if t.doubt { return true } }; parts.is_empty() }
 
 /// The model that most words in doubt were read with.
 priv fn most_used(r: Reader, parts: [Part], first: u64) -> u64 {
     let count = Vec.filled(r.models.len(), 0u64)
-    for t in parts { if t.doubt { count[t.model] += 1 } }
+    for t in parts { if t.doubt && !only_numbers(r, t.model) { count[t.model] += 1 } }
     let best = first
     for m in 0..count.len() { if count[m] > count[best] { best = m } }
     best
@@ -301,18 +502,20 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Opt
     let parts = read_with(r, p, i, first, room_for(r, first))
     if in_doubt(parts) { for m in 0..r.models.len() { if m != first {
         let new = read_with(r, p, i, m, room_for(r, m))
+        if only_numbers(r, m) { parts = better_of(r, strict, true, parts, without_latin(r, new)); continue }
         if r.right[m] && !r.right[first] && mostly_arabic(r, new) { for k in 0..parts.len() { if parts[k].word.letters.len() <= 3 && !has_digit(r.models[first], parts[k].word) { parts[k].doubt = true } } }
-        parts = better_of(r, strict, parts, new)
+        parts = better_of(r, strict, false, parts, new)
     } } }
+    parts = numbers_alone(r, p, i, parts)
     // A little more or less paper around the letters often makes the difference.
     if in_doubt(parts) {
         let m = most_used(r, parts, first)
-        for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(r, strict, parts, read_with(r, p, i, m, room)) } }
+        for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(r, strict, false, parts, read_with(r, p, i, m, room)) } }
     }
     // Something from the line above or below may stand in the way.
     let lost = like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0)
     if lost && part_sure(parts) < BAD {
-        for m in 0..r.models.len() { for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
+        for m in 0..r.models.len() { if only_numbers(r, m) { continue }; for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
             let new = read_with(r, p, i, m, room)
             if part_sure(new) > part_sure(parts) && !(strict && only_looks_arabic(r, parts, new, -1.0, 1.0e9)) { parts = new }
         } }
@@ -376,14 +579,15 @@ priv fn is_amount(s: str) -> bool {
 }
 
 /// Where a run of words is in doubt, takes what another model reads there if that is surer.
-priv fn better_of(r: Reader, strict: bool, move old: Vec<Part>, new: [Part]) -> Vec<Part> {
+/// `numbers`: only where there are no Arabic letters.
+priv fn better_of(r: Reader, strict: bool, numbers: bool, move old: Vec<Part>, new: [Part]) -> Vec<Part> {
     let out: Vec<Part> = []
     let i: u64 = 0
     if old.is_empty() { for t in new { out.push(t.clone()) } }
     while i < old.len() {
-        if !old[i].doubt { out.push(old[i].clone()); i += 1; continue }
+        if !asked(old[i], numbers) { out.push(old[i].clone()); i += 1; continue }
         let j = i
-        while j < old.len() && old[j].doubt { j += 1 }
+        while j < old.len() && asked(old[j], numbers) { j += 1 }
         let (lo, hi) = (if i == 0 { -1.0 } else { old[i - 1].word.right - 1.0 }, if j == old.len() { 1.0e9 } else { old[j].word.left + 1.0 })
         let here: Vec<Word> = []
         let there: Vec<Word> = []
@@ -392,12 +596,14 @@ priv fn better_of(r: Reader, strict: bool, move old: Vec<Part>, new: [Part]) -> 
         for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { there.push(t.word.clone()) } }
         // The Arabic model is often sure of numbers that it reads wrongly.
         let ahead = if plain { 30.0 } else { 0.0 }
-        if mean_sure(there) + ahead > mean_sure(here) && !(strict && only_looks_arabic(r, old[i..j], new, lo, hi)) { for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { out.push(t.clone()) } } }
+        if mean_sure(there) + ahead > mean_sure(here) && !(strict && only_looks_arabic(r, old[i..j], new, lo, hi)) && !only_looks_latin(r, old[i..j], new, lo, hi) { for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { out.push(t.clone()) } } }
         else { for k in i..j { out.push(old[k].clone()) } }
         i = j
     }
     out
 }
+
+priv fn asked(t: Part, numbers: bool) -> bool { if numbers { t.plain } else { t.doubt } }
 
 /// In a picture's scribbles or a strange typeface the Arabic model finds an Arabic one or two. Where the
 /// other model read before, it needs some letters, and to be sure of them.
@@ -413,6 +619,23 @@ priv fn only_looks_arabic(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64)
     }
     asked && (arabic < 3 || arabic * 3 < all || sum < 80.0 * all.to_f64())
 }
+
+/// Where an Arabic word is hard to read, the English model finds a short one of its own, and is not very sure of it.
+priv fn only_looks_latin(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64) -> bool {
+    let (was, here, there, latin): (bool, Vec<Word>, Vec<Word>, bool) = (false, [], [], false)
+    for t in old { here.push(t.word.clone()); was = was || has_right(r.models[t.model], t.word) }
+    for t in new {
+        let mid = (t.word.left + t.word.right) / 2.0
+        if mid <= lo || mid >= hi { continue }
+        there.push(t.word.clone())
+        latin = latin || has_left(r.models[t.model], t.word)
+    }
+    let sure = mean_sure(there)
+    was && latin && sure < SURELY_LATIN && sure < mean_sure(here) + 30.0
+}
+
+/// Latin words in Arabic lines that are really there are read this surely or more.
+priv const SURELY_LATIN: f64 = 80.0
 
 priv fn sides_of(r: Reader, parts: [Part]) -> Vec<Side> {
     let out: Vec<Side> = []

@@ -33,7 +33,7 @@ priv fn bit_of(p: Piece, mark: bool) -> Bit {
     for w in p.words {
         if !text.is_empty() { text.push(" ") }
         text.push(w.text)
-        if mark && w.sure < DOUBTFUL { text.push(MARK) }
+        if mark && w.doubtful() { text.push(MARK) }
         sure = std.f64.min(sure, w.sure)
         letters += w.text.len() + 1
         for c in w.text.chars() { latin = latin || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
@@ -111,6 +111,17 @@ priv const CELL_GAP: f64 = 1.8
 /// Words below this are marked.
 pub const DOUBTFUL: f64 = 70.0
 pub const MARK: str = "[?]"
+
+/// May this word be wrong? Of the Arabic words that are in no list and read less surely than this, every fourth is.
+pub fn Token.doubtful(t: Token) -> bool {
+    if t.sure < DOUBTFUL { return true }
+    if t.known || t.sure >= NEW_WORD { return false }
+    let n: u64 = 0
+    for c in t.text.chars() { if c >= 0x621 && c <= 0x64a { n += 1 } }
+    n >= 2
+}
+
+priv const NEW_WORD: f64 = 80.0
 
 pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
     let out: Vec<Line> = []

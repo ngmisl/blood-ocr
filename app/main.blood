@@ -42,7 +42,7 @@ priv fn read_all(what: str, files: [str], languages: [ocr.Language], plain: bool
             if !o.whole { std.sys.Stdio.eprintln("$name: the file is damaged, a part of the page is missing") }
             let p = ocr.read_page(r, o.g)
             let (doubts, lost, all) = (0u64, 0u64, 0u64)
-            for x in p.pieces { for w in x.words { if w.text.is_empty() { lost += 1; continue }; all += 1; if w.sure < ocr.DOUBTFUL { doubts += 1 } } }
+            for x in p.pieces { for w in x.words { if w.text.is_empty() { lost += 1; continue }; all += 1; if w.doubtful() { doubts += 1 } } }
             if all > 0 { found = true }
             if what == "words" { std.sys.Stdio.write_out(table_of(p, n + 1))?; continue }
             if files.len() > 1 || pages > 1 { std.sys.Stdio.write_out("${if any { "\n" } else { "" }}=== $name\n")? }

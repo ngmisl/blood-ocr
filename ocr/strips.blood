@@ -78,6 +78,8 @@ priv fn meet(a0: i64, a1: i64, b0: i64, b1: i64) -> i64 { std.num.min(a1, b1) - 
 
 priv fn is_letter(b: Blob, size: i64) -> bool {
     let (w, h) = (wide(b), high(b))
+    // A frame around the text, or a side and the foot of one: large, with next to nothing in it.
+    if h > 2 * size && w > 4 * size && b.area * 10 < w * h { return false }
     h * 10 >= size * 4 && h <= 6 * size && w <= 40 * h && !(w > 6 * h && h * 3 < size) && !(h * 2 > 5 * size && w * 8 < h)
 }
 
@@ -138,7 +140,7 @@ priv fn gutter(g: Cells, x0: i64, x1: i64, y: i64) -> bool {
     both * g.c >= 6 * g.size
 }
 
-priv fn find_strips(ink: Ink) -> Strips {
+priv fn find_strips(ink: Ink, g: Gray, look: Look) -> Strips {
     let n = ink.blobs.len()
     let of_blob = Vec.filled(n, NO_STRIP)
     let size = ink.size
@@ -182,7 +184,7 @@ priv fn find_strips(ink: Ink) -> Strips {
     join_strips(mut list, mut groups, ink, grid, true)
     part_lines(mut list, mut groups, ink)
     for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
-    add_dots(ink, mut list, mut of_blob)
+    add_dots(ink, g, look, mut list, mut of_blob)
     give_room(mut list, size)
     Strips { list, of_blob }
 }
@@ -353,15 +355,20 @@ priv fn part_lines(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
 }
 
 /// Dots, commas and accents go to the piece they are next to. A dash on its own is a piece too.
-priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
+priv fn add_dots(ink: Ink, g: Gray, look: Look, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
     let size = ink.size
+    // Specks are dirt on a scan. On a screen there are few, and these are the dots of small letters and colons.
+    let (specks, letters) = (0u64, 0u64)
+    for i in 0..ink.blobs.len() { if ink.blobs[i].area < 3 { specks += 1 } else if of_blob[i] != NO_STRIP { letters += 1 } }
+    let screen = look.shades && look.even && specks * 4 < letters
+    let least = if !look.shades { 3i64 } else if screen || size < 14 { 1 } else if size < 20 { 2 } else { 3 }
     // As the letters alone have it: a piece that grows with its dots would reach for those of the next line.
     let first: Vec<Strip> = []
     let spans: Vec<(i64, i64)> = []
     for s in list { first.push(s); spans.push(span_of(s)) }
     for i in 0..ink.blobs.len() {
         let b = ink.blobs[i]
-        if of_blob[i] != NO_STRIP || b.area < 3 || high(b) > 2 * size || wide(b) > 4 * size { continue }
+        if of_blob[i] != NO_STRIP || b.area < least || (b.area < 3 && !look.even && !stands_out(g, b)) || high(b) > 2 * size || wide(b) > 4 * size { continue }
         if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
         for s in 0..first.len() {
@@ -377,7 +384,7 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
             of_blob[i] = best
             let s = best.to_u64()
             // Dots and signs above and below Arabic letters need room, specks don't.
-            let sign = std.num.max(wide(b), high(b)) * 6 >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
+            let sign = std.num.max(wide(b), high(b)) * (if screen { 12 } else { 6 }) >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
             let d = drop_of(list[s], b)
             let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0 - d), std.num.max(list[s].y1, b.y1 - d)) } else { (list[s].y0, list[s].y1) }
             list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, ..list[s] }
@@ -387,6 +394,17 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
             list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1, mid: 0.0, tilt: 0.0, sag: 0.0 })
         }
     }
+}
+
+/// On a photo, the dots of small letters are much darker than the grain of the paper.
+priv fn stands_out(g: Gray, b: Blob) -> bool {
+    let (dark, paper) = (255u8, 0u8)
+    let (w, h) = (g.w.to_i64(), g.h.to_i64())
+    for y in std.num.max(0, b.y0 - 2)..std.num.min(h, b.y1 + 2) { for x in std.num.max(0, b.x0 - 2)..std.num.min(w, b.x1 + 2) {
+        let p = g.px[(y * w + x).to_u64()]
+        if y >= b.y0 && y < b.y1 && x >= b.x0 && x < b.x1 { dark = std.num.min(dark, p) } else { paper = std.num.max(paper, p) }
+    } }
+    dark.to_u64() * 100 < paper.to_u64() * 55
 }
 
 /// Is it one of many dashes in a row, a dashed rule?
