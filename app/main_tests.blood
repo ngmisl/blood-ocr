@@ -68,6 +68,17 @@ priv fn holds_the_chat(t: str) -> bool {
 test "a chat on a dark screen" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("chat-dark.png")?; assert holds_the_chat(t) } }
 test "a chat with white letters on blue" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("chat-light.png")?; assert holds_the_chat(t) } }
 
+/// A scan of an invented certificate, with specks all over the white paper.
+test "dirt on the paper is no punctuation" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let t = text_of("specks.png")?
+        for line in ["Excavation | 118,204.50 | 64,310.25 | 182,514.75\n", "Raft, grade C40 | 902,450.00 | 223,119.50 | 1,125,569.50\n", "Site fencing | 9,475.00 | 1,280.60 | 10,755.60\n", "Net amount due (AED) | 1,401,826.80\n", "Checked by: B. Example, P.Eng.\n"] { assert t.contains(line) }
+        assert !t.contains("[?]")
+    }
+}
+
+test "a sign with two large lines" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("sign.png")?; assert t == "موقف زوار المتجر\nيرجى الدفع عند البوابة\n" } }
+
 test "letters that nobody sees on a dark screen are left out" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let r = ocr.Reader.built_in([.English, .Arabic])?

@@ -226,7 +226,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         let seen = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Vec<Seen> { look_for_numbers(d, page, i) })
         // Without its empty boxes a line is read once more.
         let boxes: Vec<(u64, u64)> = []
-        for b in boxes_on(page.ink, page.strips) { if !in_a_number(page.ink.blobs[b.0], seen[b.1]) { boxes.push(b) } }
+        for b in boxes_on(page.ink, page.strips) { if sharp_box(page.ink, b.0, page.strips.list[b.1]) || !in_a_number(page.ink.blobs[b.0], seen[b.1]) { boxes.push(b) } }
         for i in ids { if latin[i] { seen[i] = only_clear(seen[i]) } }
         let lead = lead_of(seen)
         if !boxes.is_empty() {
@@ -243,7 +243,8 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         }
     } }
     if r.right[first] && has_arabic(found) { say_what_is_missing(mut found, page) }
-    for p in found { if p is .Some(x) { pieces.push(x.clone()) } }
+    let pointed = uses_points(found)
+    for i in 0..found.len() { if found[i] is .Some(x) { let y = x.clone(); hold_against_points(mut y.words, page, i, pointed); pieces.push(y) } }
     if only_noise(pieces, ids.len()) { pieces = [] }
     let rules: Vec<Rule> = []
     for z in page.ink.rules { rules.push(Rule { x0: z.x0.to_f64(), x1: z.x1.to_f64(), y: (z.y0 + z.y1).to_f64() / 2.0 }) }
@@ -252,7 +253,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
 
 /// The line as it was before the zeros were known. A few of them at its ends are no reason to read all of it again:
 /// the digit reader sees to them.
-priv fn same_strip(list: [Strip], s: Strip, size: i64) -> Option<u64> { list.find_index({ o => o.letters == s.letters && o.y0 == s.y0 && o.y1 == s.y1 && o.x0 >= s.x0 && o.x0 - s.x0 <= 2 * size && o.x1 <= s.x1 && s.x1 - o.x1 <= 2 * size }) }
+priv fn same_strip(list: [Strip], s: Strip, size: i64) -> Option<u64> { list.find_index({ o => o.letters == s.letters && o.dots == s.dots && o.y0 == s.y0 && o.y1 == s.y1 && o.x0 >= s.x0 && o.x0 - s.x0 <= 2 * size && o.x1 <= s.x1 && s.x1 - o.x1 <= 2 * size }) }
 
 /// Hardly any of the pieces is text, and that little is in doubt: noise, a pattern or a drawing.
 priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
@@ -789,7 +790,14 @@ priv fn same_points(mut seen: Vec<Vec<Seen>>, lead: f64) {
 /// Above 0 these are Arabic digits, all of the page taken into account.
 priv fn kind_of(x: Seen, lead: f64) -> f64 { x.lead + lead - std.num.clamp(x.lead, -4.0, 4.0) / 2.0 }
 
-/// In some typefaces a zero or a five is as square as a box.
+/// `28□50`: the typeface has no sign for the point. Read as a zero, that would be a hundred times the price.
+/// Large enough, a real zero has round corners, and a small one stands on the line like the other digits.
+priv fn sharp_box(ink: Ink, id: u64, s: Strip) -> bool {
+    let b = ink.blobs[id]
+    has_corners(ink, id) && (high(b) >= 16 || b.y1 - s.base >= std.num.max(2, high(b) / 6))
+}
+
+/// In small print a zero or a five can be as square as a box.
 priv fn in_a_number(b: Blob, seen: [Seen]) -> bool {
     let mid = (b.x0 + b.x1).to_f64() / 2.0
     for x in seen { if mid > x.left - 2.0 && mid < x.right + 2.0 && std.f64.max(x.arabic.sure, x.western.sure) > 0.5 { return true } }

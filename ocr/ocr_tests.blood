@@ -75,6 +75,15 @@ test "amounts with a gap at the comma or the point become one" {
     assert t.trim() == "500,842.00 and 4,917.20 in 2026, 14 of them"
 }
 
+test "an amount torn at the comma or the point is one again, and a number that cannot be gets a mark" {
+    assert as_one("431,949", "80") == "431,949.80" && as_one("148", "213.67") == "148,213.67" && as_one("1,037", ",021.32") == "1,037,021.32" && as_one("-698", "108.14") == "-698,108.14"
+    // Two numbers side by side: a count and an amount, a day and a year, two amounts.
+    assert as_one("12", "80") == "" && as_one("14", "2026") == "" && as_one("9,475.00", "1,280.60") == "" && as_one("1,4", "213.67") == ""
+    assert without_dirt("276,228:99") == "276,228.99" && without_dirt("845;606.63") == "845,606.63" && without_dirt("11:48") == "" && without_dirt("1,250.00") == "" && without_dirt("12:30:05") == ""
+    for s in ["5.19,405.58", "8,290,144,93", "1.098.316.63", "1,125,369,50", "708,17221", "1,,250.00"] { assert is_odd_number(s) }
+    for s in ["1,125,359.50", "1.125.359,50", "28.02.2026", "3.1.4", "12,34,567.00", "2026,", "9.50", "1,250", "0.5.", "17221", "10,000,000", "192.168.1.20"] { assert !is_odd_number(s) }
+}
+
 /// The codes of fax machines: no two may begin alike, or a line could be read in two ways.
 test "every code of a run is told from the others" {
     for table in ["$WHITE_RUNS$LONG_RUNS", "$BLACK_RUNS$LONG_RUNS"] {

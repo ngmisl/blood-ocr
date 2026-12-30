@@ -14,6 +14,8 @@ priv struct Strip {
     mid: f64, tilt: f64, sag: f64,
     /// It is part of a picture.
     pic: bool = false,
+    /// Points, commas and the dots of letters.
+    dots: u64 = 0,
 }
 
 /// By how much the line lies lower at `x` than in its middle.
@@ -70,7 +72,8 @@ priv fn bend_of(feet: [(f64, f64)], size: f64) -> (f64, f64, f64) {
     (mid, bent.tilt, bent.sag)
 }
 
-priv struct Strips { list: Vec<Strip>, of_blob: Vec<u32> }
+/// `maybe`: the line for which this dot, taken for dirt, may be a point after all.
+priv struct Strips { list: Vec<Strip>, of_blob: Vec<u32>, maybe: Vec<u32> }
 
 priv const NO_STRIP: u32 = 0xFFFFFFFF
 
@@ -146,10 +149,10 @@ priv fn find_strips(ink: Ink, g: Gray, look: Look, zeros: bool) -> Strips {
     let n = ink.blobs.len()
     let of_blob = Vec.filled(n, NO_STRIP)
     let size = ink.size
-    if size == 0 { return Strips { list: [], of_blob } }
+    if size == 0 { return Strips { list: [], of_blob, maybe: [] } }
     let ids: Vec<u32> = []
     for i in 0..n { if is_letter(ink.blobs[i], size) && !(look.shades && is_frame(ink.blobs[i], size)) { ids.push(i.to_u32()) } }
-    if ids.len() > MOST_ON_PAGE { return Strips { list: [], of_blob } }
+    if ids.len() > MOST_ON_PAGE { return Strips { list: [], of_blob, maybe: [] } }
     ids.sort_by { (a: u32, b: u32) -> Ordering => ink.blobs[a.to_u64()].x0.cmp(ink.blobs[b.to_u64()].x0) }
     let up: Vec<u32> = []
     for i in 0..n { up.push(i.to_u32()) }
@@ -201,9 +204,9 @@ priv fn find_strips(ink: Ink, g: Gray, look: Look, zeros: bool) -> Strips {
         let s = list[at.to_u64()]
         list[at.to_u64()] = Strip { x0: std.num.min(s.x0, b.x0), x1: std.num.max(s.x1, b.x1), ..s }
     } }
-    add_dots(ink, g, look, mut list, mut of_blob)
+    let maybe = add_dots(ink, g, look, zeros, mut list, mut of_blob)
     give_room(mut list, size)
-    Strips { list, of_blob }
+    Strips { list, of_blob, maybe }
 }
 
 /// `٢٠٠٦` looks like two letters with a wide blank between them: the Arabic zero is a dot, half way up.
@@ -445,20 +448,21 @@ priv fn part_lines(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
 }
 
 /// Dots, commas and accents go to the piece they are next to. A dash on its own is a piece too.
-priv fn add_dots(ink: Ink, g: Gray, look: Look, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
+priv fn add_dots(ink: Ink, g: Gray, look: Look, arabic: bool, mut list: Vec<Strip>, mut of_blob: Vec<u32>) -> Vec<u32> {
     let size = ink.size
     // Specks are dirt on a scan. On a screen there are few, and these are the dots of small letters and colons.
     let (specks, letters) = (0u64, 0u64)
     for i in 0..ink.blobs.len() { if ink.blobs[i].area < 3 { specks += 1 } else if of_blob[i] != NO_STRIP { letters += 1 } }
     let screen = look.shades && look.even && specks * 4 < letters
-    let least = if !look.shades { 3i64 } else if screen || size < 14 { 1 } else if size < 20 { 2 } else { 3 }
+    let least = if !look.shades { 3i64 } else if screen || size < 20 { 1 } else if size < 30 { 2 } else { 3 }
     // As the letters alone have it: a piece that grows with its dots would reach for those of the next line.
     let first: Vec<Strip> = []
     let spans: Vec<(i64, i64)> = []
     for s in list { first.push(s); spans.push(span_of(s)) }
+    let (small, home): (Vec<u64>, Vec<u32>) = ([], [])
     for i in 0..ink.blobs.len() {
         let b = ink.blobs[i]
-        if of_blob[i] != NO_STRIP || b.area < least || (b.area < 3 && !look.even && !stands_out(g, b)) || high(b) > 2 * size || wide(b) > 4 * size { continue }
+        if of_blob[i] != NO_STRIP || b.area < least || high(b) > 2 * size || wide(b) > 4 * size { continue }
         if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
         for s in 0..first.len() {
@@ -470,6 +474,16 @@ priv fn add_dots(ink: Ink, g: Gray, look: Look, mut list: Vec<Strip>, mut of_blo
             if side * 10 > 8 * high || off * 10 > 4 * high { continue }
             if 2 * off + side < near { near = 2 * off + side; best = s.to_u32() }
         }
+        small.push(i)
+        home.push(best)
+    }
+    let dirt = find_dirt(ink, g, first, of_blob, small, home, arabic)
+    let maybe = Vec.filled(ink.blobs.len(), NO_STRIP)
+    for k in 0..small.len() {
+        let (i, best) = (small[k], home[k])
+        if dirt[k] is .Yes { continue }
+        if dirt[k] is .Maybe { maybe[i] = best; continue }
+        let b = ink.blobs[i]
         if best != NO_STRIP {
             of_blob[i] = best
             let s = best.to_u64()
@@ -477,24 +491,159 @@ priv fn add_dots(ink: Ink, g: Gray, look: Look, mut list: Vec<Strip>, mut of_blo
             let sign = std.num.max(wide(b), high(b)) * (if screen { 12 } else { 6 }) >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
             let d = drop_of(list[s], b)
             let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0 - d), std.num.max(list[s].y1, b.y1 - d)) } else { (list[s].y0, list[s].y1) }
-            list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, ..list[s] }
+            list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, dots: list[s].dots + 1, ..list[s] }
         } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) && !ink.pic[i] {
             let mid = (b.y0 + b.y1) / 2
             of_blob[i] = list.len().to_u32()
             list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1, mid: 0.0, tilt: 0.0, sag: 0.0 })
         }
     }
+    maybe
 }
 
-/// On a photo, the dots of small letters are much darker than the grain of the paper.
-priv fn stands_out(g: Gray, b: Blob) -> bool {
-    let (dark, paper) = (255u8, 0u8)
+@derive(Copy)
+priv enum Dirt { No, Maybe, Yes }
+
+/// Which of these dots are dirt? Dirt lies on blank paper just as often as on a line, so the paper between the
+/// lines tells how much of it to expect, of each size and as dark as the dot or darker: the grain of a photo is faint. Against that stands what a text of this length usually has:
+/// points at the feet, right behind a letter, and dots above letters, all of about the same size. And what this
+/// page has more of than dirt would bring, at one height and of one size: colons, rows of points, Arabic dots.
+priv fn find_dirt(ink: Ink, g: Gray, list: [Strip], of_blob: [u32], small: [u64], home: [u32], arabic: bool) -> Vec<Dirt> {
+    let out = Vec.filled(small.len(), Dirt.No)
+    let size = ink.size
+    let most = (size * size / 6 + 2).to_u64()
+    // The part of the page that has lines on it, a little around them, and what they leave blank there.
+    let (x0, x1, y0, y1, taken, letters) = (ink.w.to_i64(), 0i64, ink.h.to_i64(), 0i64, 0i64, 0.0f64)
+    for s in list {
+        if s.pic { continue }
+        let t = s.y1 - s.y0
+        x0 = std.num.min(x0, s.x0 - 3 * size); x1 = std.num.max(x1, s.x1 + 3 * size)
+        y0 = std.num.min(y0, s.y0 - 3 * size); y1 = std.num.max(y1, s.y1 + 3 * size)
+        taken += (s.x1 - s.x0 + t * 16 / 10) * (t * 18 / 10)
+        letters += s.letters.to_f64()
+    }
+    x0 = std.num.max(0, x0); y0 = std.num.max(0, y0); x1 = std.num.min(ink.w.to_i64(), x1); y1 = std.num.min(ink.h.to_i64(), y1)
+    if x1 <= x0 || y1 <= y0 { return out }
+    let all = (x1 - x0) * (y1 - y0)
+    let blank = std.num.max(all - taken, all / 5).to_f64()
+    let stray = Vec.filled(most * LEVELS, 0.0f64)
+    let n: u64 = 0
+    for k in 0..small.len() {
+        let b = ink.blobs[small[k]]
+        if home[k] == NO_STRIP && is_dot(b, size) && !ink.pic[small[k]] && b.x0 >= x0 && b.x1 <= x1 && b.y0 >= y0 && b.y1 <= y1 { for l in 0..level_of(g, b) + 1 { stray[b.area.to_u64() * LEVELS + l] += 1.0 }; n += 1 }
+    }
+    if n < 3 { return out }
+    // Where each dot stands: how high, and next to what.
+    let rows = (10 * size).to_u64()
+    let inside = Vec.filled(most * rows * PLACES * LEVELS, 0.0f64)
+    let (places, wide_as) = places_in(ink, list, of_blob)
+    let at: Vec<(u64, u64, u64)> = []
+    for k in 0..small.len() {
+        let b = ink.blobs[small[k]]
+        if home[k] == NO_STRIP || !is_dot(b, size) || ink.pic[small[k]] { at.push((0, 0, 0)); continue }
+        let h = home[k].to_u64()
+        let x = (b.x0 + b.x1) / 2 - list[h].x0
+        let place = if x >= 0 && x < places[h].len().to_i64() { places[h][x.to_u64()].to_u64() } else if x >= 0 && b.x0 - list[h].x1 <= behind(size) { 1 } else { 2 }
+        let row = std.num.min(rows.to_i64() - 2, std.num.max(1, over_foot(b, list[h]) + 5 * size)).to_u64()
+        let level = level_of(g, b)
+        at.push((row, place, level))
+        for l in 0..level + 1 { inside[((b.area.to_u64() * rows + row) * PLACES + place) * LEVELS + l] += 1.0 }
+    }
+    // Arabic has dots at all heights. Then the letters have far more of them than dirt would bring, taken together.
+    let on_letters = Vec.filled(most * LEVELS, 0.0f64)
+    for v in 0..most { for q in 0..rows { for l in 0..LEVELS { on_letters[v * LEVELS + l] += inside[(v * rows + q) * PLACES * LEVELS + l] } } }
+    let feet: Vec<Vec<u64>> = []
+    for _ in 0..list.len() { feet.push([]) }
+    for k in 0..small.len() { if at[k].0 != 0 && over_foot(ink.blobs[small[k]], list[home[k].to_u64()]) * 4 > -size { feet[home[k].to_u64()].push(small[k]) } }
+    let whole = size.to_f64()
+    let usual = std.f64.ln(std.f64.max(1.0, 0.042 * whole * whole))
+    for k in 0..small.len() {
+        let b = ink.blobs[small[k]]
+        let (row, place, level) = at[k]
+        if row == 0 { continue }
+        let a = b.area.to_u64()
+        let (there, here, fit, dotted, loose) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for v in std.num.max(1, a * 7 / 10)..std.num.min(most, a * 14 / 10 + 1) {
+            there += stray[v * LEVELS + level]
+            dotted += on_letters[v * LEVELS + level]
+            fit += bell(std.f64.ln(v.to_f64()) - usual, 0.45) / v.to_f64()
+            if std.f64.ln(v.to_f64()) > usual - 2.4 { loose += 0.35 / v.to_f64() }
+            for q in row - 1..row + 2 { here += inside[((v * rows + q) * PLACES + place) * LEVELS + level] }
+        }
+        if there < 3.0 { continue }
+        let chance = there / blank * (3 * wide_as[place]).to_f64()
+        let m = over_foot(b, list[home[k].to_u64()]).to_f64()
+        let text = if place == 1 { 0.1 * bell(m + 0.08 * whole, 0.06 * whole + 0.8) + 0.03 * bell(m + 0.65 * whole, 0.1 * whole + 0.8) } else if place == 0 { 0.15 * bell(m + 0.95 * whole, 0.12 * whole + 0.8) } else { 0.0 }
+        // Hyphens, one or two in a line. Little of the dirt is that wide.
+        if place == 1 && wide(b) * 10 >= high(b) * 13 && wide(b) * 6 >= size { text += 0.03 * bell(m + 0.38 * whole, 0.08 * whole + 0.8) }
+        let expected = letters * fit * 3.0 * (text + 0.001 / (1.8 * whole))
+        if place == 0 {
+            let by_dirt = there / blank * wide_as[0].to_f64() * 2.4 * whole
+            expected += std.f64.max(0.0, dotted - 0.7 * by_dirt) * 3.0 / (2.4 * whole)
+        }
+        // Where the letters are known to be Arabic, every other one has a dot.
+        if arabic && place < 2 { expected += letters * loose * (if place == 0 { 0.5 } else { 0.1 }) * 3.0 / (2.4 * whole) }
+        let more = std.f64.max(0.0, here - 1.0 - chance)
+        let points = expected + (if place == 2 { 0.1 } else { 0.35 }) * more
+        if points < 0.7 * chance && !in_colon(ink, b, place, m / whole, feet[home[k].to_u64()]) { out[k] = if place == 1 && points > 0.1 * chance { .Maybe } else { .Yes } }
+    }
+    out
+}
+
+/// Two like dots straight above one another are no chance.
+priv fn in_colon(ink: Ink, b: Blob, place: u64, height: f64, feet: [u64]) -> bool {
+    if place == 0 || b.area < 3 || height > -0.35 || height < -0.95 { return false }
+    for k in feet {
+        let o = ink.blobs[k]
+        if std.num.max(o.x0 - b.x0, b.x0 - o.x0) <= 1 && std.num.max(o.x1 - b.x1, b.x1 - o.x1) <= 1 && o.y0 > b.y1 && o.area * 10 >= b.area * 6 && b.area * 10 >= o.area * 6 { return true }
+    }
+    false
+}
+
+/// How dark a dot is against the paper around it, from faint to black.
+priv const LEVELS: u64 = 4
+priv fn level_of(g: Gray, b: Blob) -> u64 {
+    let (dark, paper) = (255u64, 1u64)
     let (w, h) = (g.w.to_i64(), g.h.to_i64())
     for y in std.num.max(0, b.y0 - 2)..std.num.min(h, b.y1 + 2) { for x in std.num.max(0, b.x0 - 2)..std.num.min(w, b.x1 + 2) {
-        let p = g.px[(y * w + x).to_u64()]
+        let p = g.px[(y * w + x).to_u64()].to_u64()
         if y >= b.y0 && y < b.y1 && x >= b.x0 && x < b.x1 { dark = std.num.min(dark, p) } else { paper = std.num.max(paper, p) }
     } }
-    dark.to_u64() * 100 < paper.to_u64() * 55
+    let share = (paper - std.num.min(paper, dark)) * 100 / paper
+    if share < 25 { 0 } else if share < 40 { 1 } else if share < 60 { 2 } else { 3 }
+}
+
+/// Small and round. A dash is no dirt.
+priv fn is_dot(b: Blob, size: i64) -> bool { std.num.max(high(b), wide(b)) * 5 <= size * 2 && b.area < size * size / 6 + 2 && !(wide(b) >= 4 && wide(b) > 2 * high(b)) }
+
+/// How far below the foot of the line the middle of a dot lies.
+priv fn over_foot(b: Blob, s: Strip) -> i64 { (b.y0 + b.y1) / 2 - s.base - drop_of(s, b) }
+
+priv fn bell(x: f64, wide: f64) -> f64 { std.f64.exp(-0.5 * x * x / (wide * wide)) / (2.507 * wide) }
+
+/// Every column of every line: 0 has a letter, 1 is right behind one, 2 is other blank. And how many there are of each.
+priv const PLACES: u64 = 3
+priv fn behind(size: i64) -> i64 { size / 2 + 1 }
+
+priv fn places_in(ink: Ink, list: [Strip], of_blob: [u32]) -> (Vec<Vec<u8>>, Vec<i64>) {
+    let out: Vec<Vec<u8>> = []
+    let count = Vec.filled(PLACES, 0i64)
+    for s in list { out.push(Vec.filled(std.num.max(0, s.x1 - s.x0).to_u64(), 2u8)) }
+    for i in 0..ink.blobs.len() {
+        if of_blob[i] == NO_STRIP { continue }
+        let (s, b) = (of_blob[i].to_u64(), ink.blobs[i])
+        for x in std.num.max(0, b.x0 - list[s].x0)..std.num.min(out[s].len().to_i64(), b.x1 - list[s].x0) { out[s][x.to_u64()] = 0 }
+    }
+    for s in 0..list.len() {
+        let far: i64 = 1000
+        for x in 0..out[s].len() {
+            if out[s][x] == 0 { far = 0 } else { far += 1; if far <= behind(ink.size) { out[s][x] = 1 } }
+            if !list[s].pic { count[out[s][x].to_u64()] += 1 }
+        }
+        // And the paper at both ends from which dots are taken in.
+        if !list[s].pic { count[1] += behind(ink.size); count[2] += std.num.max(0, (list[s].y1 - list[s].y0) * 16 / 10 - behind(ink.size)) }
+    }
+    (out, count)
 }
 
 /// Is it one of many dashes in a row, a dashed rule?

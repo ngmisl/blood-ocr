@@ -46,6 +46,25 @@ priv fn is_empty_inside(ink: Ink, b: Blob) -> bool {
     true
 }
 
+/// A box has four square corners, a zero none. On a page that was askew, two opposite ones may lack a little.
+priv fn has_corners(ink: Ink, id: u64) -> bool {
+    let b = ink.blobs[id]
+    let (down, up) = (0i64, 0i64)
+    for y in b.y0.to_u64()..b.y1.to_u64() {
+        let (top, bottom) = (y.to_i64() < b.y0 + high(b) / 4, y.to_i64() >= b.y1 - high(b) / 4)
+        if !top && !bottom { continue }
+        let (from, to) = (b.x1, b.x0)
+        for k in ink.rows[y]..ink.rows[y + 1] {
+            let r = ink.runs[k]
+            if r.blob.to_u64() != id { continue }
+            from = std.num.min(from, r.x0.to_i64())
+            to = std.num.max(to, r.x1.to_i64())
+        }
+        if top { down += from - b.x0; up += b.x1 - to } else { down += b.x1 - to; up += from - b.x0 }
+    }
+    std.num.min(down, up) * 100 <= 2 * wide(b) * high(b)
+}
+
 /// From now on the box counts as a part of a form, not of the text.
 priv fn paint_over(mut ink: Ink, box: u64) {
     let b = ink.blobs[box]

@@ -1,0 +1,187 @@
+/// Holds the numbers that were read against the points seen in the picture. A lost decimal point makes an
+/// amount a hundred times too large, so that must not pass in silence.
+namespace ocr
+
+/// Points and commas of a line that stand between two letters: where, does it reach below the line, is it surely no dirt.
+@derive(Copy)
+priv struct Point { x: i64, low: bool, clear: bool }
+
+priv fn points_on(p: Sheet, i: u64, letters: [Blob]) -> Vec<Point> {
+    let (s, size) = (p.strips.list[i], p.ink.size)
+    let out: Vec<Point> = []
+    let small: Vec<(Blob, bool)> = []
+    for k in 0..p.ink.blobs.len() {
+        let mine = p.strips.of_blob[k] == i.to_u32()
+        if (mine || p.strips.maybe[k] == i.to_u32()) && !is_letter(p.ink.blobs[k], size) { small.push((p.ink.blobs[k], mine)) }
+    }
+    for (b, mine) in small {
+        if !is_dot(b, size) && !(wide(b) * 5 <= 2 * size && high(b) * 10 <= 6 * size) { continue }
+        let foot = b.y1 - s.base - drop_of(s, b)
+        let top = b.y0 - s.base - drop_of(s, b)
+        // At the feet, and not too small for a point.
+        if top * 10 < -4 * size || foot * 10 < -size - 5 || foot * 10 > 4 * size + 10 || b.area * 100 < size * size { continue }
+        // The foot of a broken digit stands under or in the digit, or under another piece of it.
+        let under: i64 = 0
+        for l in letters { under += std.num.max(0, std.num.min(l.x1, b.x1) - std.num.max(l.x0, b.x0)) }
+        for (o, _) in small { if o.y1 <= b.y0 && b.y0 - o.y1 <= size && std.num.min(o.x1, b.x1) > std.num.max(o.x0, b.x0) { under = wide(b) } }
+        if under * 2 > wide(b) { continue }
+        out.push(Point { x: (b.x0 + b.x1) / 2, low: foot * 8 >= size + 8, clear: mine })
+    }
+    out.sort_by { (a: Point, b: Point) -> Ordering => a.x.cmp(b.x) }
+    out
+}
+
+priv fn letters_on(p: Sheet, i: u64) -> Vec<Blob> {
+    let out: Vec<Blob> = []
+    for k in 0..p.ink.blobs.len() { if p.strips.of_blob[k] == i.to_u32() && is_letter(p.ink.blobs[k], p.ink.size) { out.push(p.ink.blobs[k]) } }
+    out
+}
+
+/// Do the amounts of this page have a point before the last two digits, and next to none a comma?
+priv fn uses_points(found: [Option<Piece>]) -> bool {
+    let (points, commas) = (0u64, 0u64)
+    for x in found { if x is .Some(p) { for w in p.words { let c = sign_before_two(w.text); if c == '.' { points += 1 } else if c == ',' { commas += 1 } } } }
+    points >= 3 && points >= 5 * commas
+}
+
+/// The sign in `46.25`, or 0.
+priv fn sign_before_two(s: str) -> u8 {
+    let b = std.bytes.of_str(s)
+    if b.len() < 4 || !only_number(s) { return 0 }
+    if is_digit(b[b.len() - 1]) && is_digit(b[b.len() - 2]) && is_digit(b[b.len() - 4]) { b[b.len() - 3] } else { 0 }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `pointed`: the other amounts of the page have a decimal point.
+priv fn hold_against_points(mut words: Vec<Token>, p: Sheet, i: u64, pointed: bool) {
+    let any = false
+    for k in 0..words.len() {
+        let plain = without_dirt(words[k].text)
+        if plain != "" { words[k].text = plain; words[k].sure = std.f64.min(words[k].sure, 60.0) }
+        any = any || only_number(words[k].text)
+    }
+    if !any { return }
+    let whole = letters_on(p, i)
+    let points = points_on(p, i, whole)
+    let letters: Vec<i64> = []
+    whole.sort_by { (a: Blob, b: Blob) -> Ordering => (a.x0 + a.x1).cmp(b.x0 + b.x1) }
+    for b in whole { letters.push((b.x0 + b.x1) / 2) }
+    let near = p.ink.size.to_f64() / 4.0
+    join_at_points(mut words, points, whole, p.ink.size)
+    for k in 0..words.len() {
+        let w = words[k].clone()
+        if !only_number(w.text) { continue }
+        let here: Vec<i64> = []
+        for x in letters { if x.to_f64() > w.x0 - near && x.to_f64() < w.x1 + near { here.push(x) } }
+        let inside: Vec<Point> = []
+        for q in points { if here.len() > 1 && q.x > here[0] && q.x < here[here.len() - 1] { inside.push(q) } }
+        if inside.len() > points_in(w.text) {
+            let sure = inside.all({ q => q.clear })
+            if sure && here.len() == digits_of(w.text).len() && here.len() == w.text.len() { words[k].text = with_points(w.text, here, inside) }
+            words[k].sure = std.f64.min(w.sure, 60.0)
+        }
+        // `46,25`, and in the picture the sign before the last two digits stands on the line.
+        if pointed && sign_before_two(w.text) == ',' && inside.len() == points_in(w.text) {
+            let last = inside[inside.len() - 1]
+            if !last.low && here[here.len() - 2] > last.x && (here.len() < 3 || here[here.len() - 3] < last.x) {
+                words[k].text = "${w.text[0..w.text.len() - 3]}.${w.text[w.text.len() - 2..w.text.len()]}"
+                words[k].sure = std.f64.min(w.sure, 60.0)
+            }
+        }
+        if is_odd_number(w.text) { words[k].sure = std.f64.min(w.sure, 60.0) }
+    }
+}
+
+/// `431,949` and `80` with a point between them, or `148` and `213.67` with a comma. Where the sign is too faint
+/// to be seen, the two still stand closer than words do.
+priv fn join_at_points(mut words: Vec<Token>, points: [Point], letters: [Blob], size: i64) {
+    let k: u64 = 0
+    while k + 1 < words.len() {
+        let (a, b) = (words[k].clone(), words[k + 1].clone())
+        k += 1
+        let whole = as_one(a.text, b.text)
+        if whole == "" || b.x0 < a.x0 { continue }
+        let mid = (a.x1 + b.x0) / 2.0
+        let (left, right) = (-1i64, std.i64.MAX)
+        // The last digit of the one, the first of the other.
+        let gap = 0i64
+        for l in letters {
+            let x = (l.x0 + l.x1) / 2
+            if x.to_f64() < mid { left = x; gap = -l.x1 } else if right == std.i64.MAX { right = x; gap += l.x0 }
+        }
+        if left < 0 || right - left > 2 * size { continue }
+        let (seen, clear) = (b.text.starts_with(","), true)
+        for q in points { if q.x > left && q.x < right { seen = true; clear = clear && q.clear } }
+        if !seen && gap * 3 > size { continue }
+        k -= 1
+        words[k] = Token { text: whole, sure: if seen && clear { std.f64.min(a.sure, b.sure) } else { std.f64.min(60.0, std.f64.min(a.sure, b.sure)) }, known: a.known, x0: a.x0, x1: b.x1 }
+        for q in k + 1..words.len() - 1 { words.swap(q, q + 1) }
+        words.truncate(words.len() - 1)
+        k += 1
+    }
+}
+
+/// `276,228:99` or `845;606.63`, where a speck stands on a point or a comma: the amount as it must have been, or nothing.
+priv fn without_dirt(s: str) -> str {
+    if !s.contains(":") && !s.contains(";") { return "" }
+    let plain = s.replace(";", ",").replace(":", ".")
+    if is_amount(plain) { plain } else { "" }
+}
+
+/// The amount that two pieces make, or nothing.
+priv fn as_one(a: str, b: str) -> str {
+    let rest = if b.starts_with(",") { b[1..b.len()].clone() } else { b.clone() }
+    let whole = if rest.len() == 2 { "$a.$rest" } else { "$a,$rest" }
+    if is_amount(if whole.starts_with("-") { whole[1..whole.len()].clone() } else { whole.clone() }) { whole } else { "" }
+}
+
+/// Two digits or more, and nothing but points, commas and the signs of numbers.
+priv fn only_number(s: str) -> bool {
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) { if c >= '0' && c <= '9' { n += 1 } else if !(c == '.' || c == ',' || c == '-' || c == '+' || c == '(' || c == ')' || c == '%') { return false } }
+    n >= 2
+}
+
+priv fn points_in(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let (n, digits, since) = (0u64, false, 0u64)
+    // Those at the end belong to the sentence.
+    for c in b { if c >= '0' && c <= '9' { n += if digits { since } else { 0 }; since = 0; digits = true } else if c == '.' || c == ',' { since += 1 } }
+    n
+}
+
+priv fn with_points(s: str, digits: [i64], points: [Point]) -> str {
+    let (out, k) = ("", 0u64)
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        while k < points.len() && i > 0 && points[k].x < digits[i] { out.push(if points[k].low { "," } else { "." }); k += 1 }
+        out.push("${b[i] - '0'}")
+    }
+    out
+}
+
+/// `5.19,405.58` or `8,290,144,93`: nobody writes a number like that.
+priv fn is_odd_number(s: str) -> bool {
+    let (groups, signs): (Vec<u64>, Vec<u8>) = ([], [])
+    let run: u64 = 0
+    for c in std.bytes.of_str(s) { if c >= '0' && c <= '9' { run += 1 } else if c == '.' || c == ',' { groups.push(run); signs.push(c); run = 0 } }
+    if run == 0 { if groups.len() < 2 { return false }; run = groups[groups.len() - 1]; groups.truncate(groups.len() - 1); signs.truncate(signs.len() - 1) }
+    groups.push(run)
+    let n = signs.len()
+    // `708,17221`: the point before the last two is gone.
+    if n > 0 && signs[n - 1] == ',' && groups[n] == 5 && groups[0] < 4 { return true }
+    if n < 2 { return false }
+    let changes: u64 = 0
+    for i in 1..n { if signs[i] != signs[i - 1] { changes += 1 } }
+    if changes > 1 { return true }
+    if changes == 1 {
+        // All but the last are the same, and stand between groups of three, or of two as in India.
+        if n > 2 && signs[n - 1] == signs[n - 2] { return true }
+        for i in 1..n { if groups[i] != 3 && groups[i] != 2 { return true } }
+        return groups[n - 1] != 3
+    }
+    let threes = false
+    for i in 1..n { threes = threes || groups[i] == 3 }
+    threes && groups[n] != 3 && (signs[0] == ',' || (n > 2 && groups[1] == 3 && groups[n - 1] == 3))
+}

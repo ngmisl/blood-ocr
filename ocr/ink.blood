@@ -127,6 +127,15 @@ priv const NO_BLOB: u32 = 0xFFFFFFFF
 /// The height of an ordinary letter: half of all ink is in blobs up to this height.
 priv fn usual_size(blobs: [Blob], pic: [bool], h: u64) -> i64 {
     let most = std.num.max(40, h.to_i64() / 8)
+    // On a page, what is taller than an eighth of it is no letter. On a sign with two lines all of them are, and
+    // what is left are their dots.
+    let (tall, low, n) = (0i64, 0i64, 0u64)
+    for i in 0..blobs.len() {
+        let (w, t) = (wide(blobs[i]), high(blobs[i]))
+        if pic[i] || t < 5 || w > 12 * t || w < 2 || blobs[i].area * 12 < w * t || t * 5 > 2 * h.to_i64() { continue }
+        if t > most { tall += t; n += 1 } else { low += t }
+    }
+    if n >= 6 && tall > low { most = h.to_i64() * 2 / 5 }
     let count = Vec.filled(most.to_u64() + 1, 0i64)
     let all: i64 = 0
     for i in 0..blobs.len() {
