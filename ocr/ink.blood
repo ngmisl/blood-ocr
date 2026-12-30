@@ -133,8 +133,9 @@ priv fn usual_size(blobs: [Blob], pic: [bool], h: u64) -> i64 {
         let b = blobs[i]
         let (w, t) = (wide(b), high(b))
         if pic[i] || t < 5 || t > most || w > 12 * t || w < 2 || b.area * 12 < w * t { continue }
-        count[t.to_u64()] += b.area
-        all += b.area
+        // By height, not by area: a few letters of a headline are no usual ones.
+        count[t.to_u64()] += t
+        all += t
     }
     if all == 0 { return 0 }
     let sum: i64 = 0
