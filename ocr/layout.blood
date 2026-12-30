@@ -1,0 +1,235 @@
+/// From pieces with places to text in reading order: columns one after the other, tables row by row.
+/// The rules are those of blood-pdf.
+namespace ocr
+
+pub struct Line {
+    pub text: str,
+    /// The weakest reading in the line, from 0 to 100.
+    pub sure: f64,
+    pub cells: u64,
+    pub block: u64,
+    pub y: f64,
+    pub size: f64,
+}
+
+/// A gap this wide, in letter sizes, parts two cells of a table. Half of it does if the line above
+/// or below has a gap there too.
+priv const CELL_GAP: f64 = 1.8
+
+/// Words below this are marked.
+pub const DOUBTFUL: f64 = 70.0
+pub const MARK: str = "[?]"
+
+pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let ids: Vec<u64> = []
+    for i in 0..p.pieces.len() { ids.push(i) }
+    let block: u64 = 0
+    read_region(p.pieces, ids, 0, mark, mut block, mut out)
+    out
+}
+
+/// The text of a page. An empty line parts blocks and paragraphs.
+pub fn page_text(p: Page, mark: bool) -> str {
+    let out = ""
+    let lines = page_lines(p, mark)
+    for i in 0..lines.len() {
+        if i > 0 {
+            if parted(lines[i - 1], lines[i]) { out.push("\n") }
+        }
+        out.push(lines[i].text)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn parted(a: Line, b: Line) -> bool {
+    let large = std.f64.max(a.size, b.size)
+    a.block != b.block || b.y - a.y > 1.9 * large || (std.f64.abs(a.size - b.size) > 0.35 * large && a.cells + b.cells == 2)
+}
+
+/// Pieces that share a line, from left to right.
+priv struct Row { y: f64, size: f64, x0: f64, x1: f64, ids: Vec<u64> }
+
+priv fn by_number(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn make_rows(all: [Piece], ids: [u64]) -> Vec<Row> {
+    let sorted: Vec<u64> = []
+    for i in ids { sorted.push(i) }
+    sorted.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].base, all[b].base) }
+    let out: Vec<Row> = []
+    for i in sorted {
+        let n = out.len()
+        let (x0, x1, y, size) = (all[i].x0, all[i].x1, all[i].base, all[i].size)
+        let (small, large) = if n > 0 { (std.f64.min(size, out[n - 1].size), std.f64.max(size, out[n - 1].size)) } else { (0.0f64, 0.0f64) }
+        if n > 0 && large < 3.0 * small && y - out[n - 1].y <= 0.45 * large {
+            if size > out[n - 1].size { out[n - 1].size = size; out[n - 1].y = y }
+            out[n - 1].x0 = std.f64.min(out[n - 1].x0, x0)
+            out[n - 1].x1 = std.f64.max(out[n - 1].x1, x1)
+            out[n - 1].ids.push(i)
+        } else { out.push(Row { y, size, x0, x1, ids: [i] }) }
+    }
+    for r in mut out { r.ids.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].x0, all[b].x0) } }
+    out
+}
+
+/// A strip without letters that parts two columns, over the rows `top..end`.
+@derive(Copy)
+priv struct Gutter { lo: f64, hi: f64, top: u64, end: u64, weight: u64 }
+
+/// What the row leaves free of the strip, if that is still wide enough.
+priv fn keep_free(all: [Piece], r: Row, strip: (f64, f64), least: f64) -> Option<(f64, f64)> {
+    let (lo, hi) = strip
+    for i in r.ids {
+        let (a, b) = (all[i].x0, all[i].x1)
+        if b <= lo || a >= hi { continue }
+        if a <= lo { lo = b } else if b >= hi { hi = a } else { return .None }
+    }
+    if hi - lo >= least { .Some((lo, hi)) } else { .None }
+}
+
+priv fn find_gutter(all: [Piece], rows: [Row]) -> Option<Gutter> {
+    if rows.len() < 3 { return .None }
+    let best: Option<Gutter> = .None
+    let tried: Vec<Gutter> = []
+    let budget: u64 = 200_000
+    for r in 0..rows.len() {
+        let least = 0.7 * rows[r].size
+        let strips: Vec<(f64, f64)> = []
+        let end = rows[r].x0
+        for i in rows[r].ids {
+            if end > rows[r].x0 && all[i].x0 - end >= least { strips.push((end, all[i].x0)) }
+            end = std.f64.max(end, all[i].x1)
+        }
+        // Columns whose lines do not stand level: this row on one side, the next on the other.
+        if r + 1 < rows.len() {
+            if rows[r + 1].x0 - rows[r].x1 >= least { strips.push((rows[r].x1, rows[r + 1].x0)) }
+            if rows[r].x0 - rows[r + 1].x1 >= least { strips.push((rows[r + 1].x1, rows[r].x0)) }
+        }
+        for (a, b) in strips {
+            let seen = false
+            for t in tried { if r >= t.top && r < t.end && a <= t.lo + 0.01 && b >= t.hi - 0.01 { seen = true } }
+            if seen || tried.len() > 400 || budget == 0 { continue }
+            let (lo, hi, top, bottom) = (a, b, r, r)
+            while bottom < rows.len() && keep_free(all, rows[bottom], (lo, hi), least) is .Some((x, y)) { lo = x; hi = y; bottom += 1; if budget > 0 { budget -= 1 } }
+            while top > 0 && keep_free(all, rows[top - 1], (lo, hi), least) is .Some((x, y)) { lo = x; hi = y; top -= 1; if budget > 0 { budget -= 1 } }
+            let g = weigh(all, rows, Gutter { lo, hi, top, end: bottom, weight: 0 })
+            tried.push(g)
+            if g.weight == 0 { continue }
+            if best is .Some(x) { if x.weight >= g.weight { continue } }
+            best = .Some(g)
+        }
+    }
+    best
+}
+
+priv fn letters_in(p: Piece) -> u64 { let n: u64 = 0; for w in p.words { n += w.text.len() + 1 }; n }
+
+/// Is it a gutter between columns of text, or a gap inside a table? Weight 0 for the latter.
+/// Columns of text fill most of their width, tables do not.
+priv fn weigh(all: [Piece], rows: [Row], g: Gutter) -> Gutter {
+    let (both, left_only, right_only, left, right, left_rows, right_rows) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let (left_ink, right_ink, left_edge, right_edge) = (0.0f64, 0.0f64, g.lo, g.hi)
+    for r in g.top..g.end {
+        let (l, k) = (0u64, 0u64)
+        for i in rows[r].ids {
+            let wide = all[i].x1 - all[i].x0
+            if all[i].x1 <= g.lo + 0.01 { l += letters_in(all[i]); left_ink += wide; left_edge = std.f64.min(left_edge, all[i].x0) }
+            else { k += letters_in(all[i]); right_ink += wide; right_edge = std.f64.max(right_edge, all[i].x1) }
+        }
+        left += l
+        right += k
+        if l > 0 { left_rows += 1 }
+        if k > 0 { right_rows += 1 }
+        if l > 0 && k > 0 { both += 1 } else if l > 0 { left_only += 1 } else { right_only += 1 }
+    }
+    let none = Gutter { weight: 0, ..g }
+    if left_rows < 3 || right_rows < 3 { return none }
+    let full = left_ink >= 0.6 * (g.lo - left_edge) * left_rows.to_f64() && right_ink >= 0.6 * (right_edge - g.hi) * right_rows.to_f64()
+    let wordy = full && left / left_rows >= 18 && right / right_rows >= 18
+    let uneven = left_only >= 3 && right_only >= 3 && left_only + right_only > both
+    if !wordy && !uneven { return none }
+    Gutter { weight: std.num.min<u64>(left, right) + 1, ..g }
+}
+
+priv fn id_list() -> Vec<u64> { [] }
+
+priv fn read_region(all: [Piece], ids: [u64], deep: u64, mark: bool, mut block: u64, mut out: Vec<Line>) {
+    if ids.is_empty() { return }
+    let rows = make_rows(all, ids)
+    if deep < 24 {
+        if find_gutter(all, rows.view_of()) is .Some(g) {
+            let (above, left, right, below) = (id_list(), id_list(), id_list(), id_list())
+            let back: u64 = 0
+            for r in 0..rows.len() {
+                for i in rows[r].ids {
+                    if r < g.top { above.push(i) } else if r >= g.end { below.push(i) }
+                    else {
+                        if all[i].right { back += 1 }
+                        if all[i].x1 <= g.lo + 0.01 { left.push(i) } else { right.push(i) }
+                    }
+                }
+            }
+            // Arabic pages begin with the column on the right.
+            if 2 * back > left.len() + right.len() { std.mem.swap(mut left, mut right) }
+            for part in [above, left, right, below] {
+                read_region(all, part, deep + 1, mark, mut block, mut out)
+                block += 1
+            }
+            return
+        }
+    }
+    for n in 0..rows.len() {
+        let near: Vec<Gap> = []
+        if n > 0 { gaps(all, rows[n - 1], mut near) }
+        if n + 1 < rows.len() { gaps(all, rows[n + 1], mut near) }
+        out.push(make_line(all, rows[n], block, near.view_of(), mark))
+    }
+}
+
+/// A gap in a line that may part cells, and where the piece after it ends.
+@derive(Copy)
+priv struct Gap { lo: f64, hi: f64, end: f64 }
+
+priv fn gaps(all: [Piece], r: Row, mut out: Vec<Gap>) {
+    let end: Option<f64> = .None
+    for i in r.ids {
+        if end is .Some(e) { if all[i].x0 - e >= 0.5 * CELL_GAP * r.size { out.push(Gap { lo: e, hi: all[i].x0, end: all[i].x1 }) } }
+        end = .Some(std.f64.max(end ?? all[i].x1, all[i].x1))
+    }
+}
+
+priv fn make_line(all: [Piece], r: Row, block: u64, near: [Gap], mark: bool) -> Line {
+    let cells: Vec<str> = []
+    let sure: f64 = 100.0
+    let (back, letters) = (0u64, 0u64)
+    for i in r.ids { let l = letters_in(all[i]); letters += l; if all[i].right { back += l } }
+    let right = 2 * back > letters
+    let last: Option<u64> = .None
+    for i in r.ids {
+        let text = ""
+        for w in all[i].words {
+            if !text.is_empty() { text.push(" ") }
+            text.push(w.text)
+            if mark && w.sure < DOUBTFUL { text.push(MARK) }
+            sure = std.f64.min(sure, w.sure)
+        }
+        let cell = true
+        if last is .Some(k) {
+            let gap = all[i].x0 - all[k].x1
+            cell = gap >= CELL_GAP * r.size
+            if !cell && gap >= 0.5 * CELL_GAP * r.size {
+                for g in near {
+                    // Only if the two cells also stand flush, on the left or on the right.
+                    let flush = std.f64.min(std.f64.abs(g.hi - all[i].x0), std.f64.abs(g.end - all[i].x1)) < 0.5 * r.size
+                    if flush && std.f64.min(g.hi, all[i].x0) - std.f64.max(g.lo, all[k].x1) >= 0.25 * CELL_GAP * r.size { cell = true }
+                }
+            }
+        }
+        if cell { cells.push(text) } else { let n = cells.len() - 1; cells[n] = if right { "$text ${cells[n]}" } else { "${cells[n]} $text" } }
+        last = .Some(i)
+    }
+    if right { cells.reverse() }
+    let text = std.text.join(cells, " | ")
+    Line { text, sure, cells: cells.len(), block, y: r.y, size: r.size }
+}

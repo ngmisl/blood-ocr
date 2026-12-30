@@ -1,0 +1,7 @@
+.blood/
+*.o
+/blood_ocr
+__pycache__/
+
+# Blood writes it anew for its latest release.
+/package.lock

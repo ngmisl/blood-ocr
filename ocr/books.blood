@@ -1,0 +1,162 @@
+/// The word lists of a model: words, patterns of numbers, and patterns of punctuation around them.
+/// Each is a net of letters: from a place in it, an edge for every letter that may follow.
+namespace ocr
+
+priv struct Book { edges: Vec<u64>, letter_bits: u64, at_start: i64 }
+
+/// Any of them may be missing (no edges).
+priv struct Books { signs: Book, words: Book, numbers: Book }
+
+/// An edge, or the start of a list, or nothing.
+priv const NOWHERE: i64 = -1
+
+/// Stands for "a word" among the signs and for "a digit" among the numbers.
+priv const ANY: u64 = 0
+
+priv fn book(data: [u8], starts: [u64], which: u64) -> Book fails { BadModel } {
+    let none = Book { edges: [], letter_bits: 1, at_start: 0 }
+    if starts[which] == std.u64.MAX { return none }
+    let d = part(data, starts, which)?
+    if d.len() < 10 || d[0] != 42 || d[1] != 0 { fail BadModel { why: "a word list of the model can't be read" } }
+    let letters = std.bytes.load_u32_le(d, 2).to_u64()
+    let n = std.bytes.load_u32_le(d, 6).to_u64()
+    if n > (d.len() - 10) / 8 || letters > 1_000_000 { fail BadModel { why: "a word list of the model ends too early" } }
+    let bits: u64 = 0
+    while (1u64 << bits) < letters + 1 { bits += 1 }
+    let edges = Vec.with_capacity<u64>(n)
+    for i in 0..n { edges.push(std.bytes.load_u64_le(d, 10 + 8 * i)) }
+    let b = Book { edges, letter_bits: bits, at_start: 0 }
+    // The edges at the start are sorted by letter. The others follow each other up to a mark.
+    let k: i64 = 0
+    while b.there(k) && b.edges[k.to_u64()] & (2u64 << bits) == 0 {
+        k += 1
+        if b.last(k - 1) { break }
+    }
+    b.at_start = k
+    b
+}
+
+priv fn Book.there(b: Book, e: i64) -> bool { e >= 0 && e.to_u64() < b.edges.len() && b.edges[e.to_u64()] != (std.u64.MAX << (b.letter_bits + 3)) }
+priv fn Book.last(b: Book, e: i64) -> bool { b.edges[e.to_u64()] & (1u64 << b.letter_bits) != 0 }
+priv fn Book.letter(b: Book, e: i64) -> u64 { b.edges[e.to_u64()] & ((1u64 << b.letter_bits) - 1) }
+/// A word may end with this edge.
+priv fn Book.ends(b: Book, e: i64) -> bool { e >= 0 && b.edges[e.to_u64()] & (4u64 << b.letter_bits) != 0 }
+
+/// Where it goes on after an edge. `NOWHERE` stands for the start, before any letter.
+/// Nothing, if every word ends here.
+priv fn Book.after(b: Book, e: i64) -> Option<i64> {
+    if e == NOWHERE { return .Some(0) }
+    let n = (b.edges[e.to_u64()] >> (b.letter_bits + 3)).to_i64()
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// The edge for this letter among those that start at `node`.
+priv fn Book.follow(b: Book, node: i64, letter: u64, must_end: bool) -> Option<i64> {
+    if node == 0 {
+        let (lo, hi) = (0i64, b.at_start - 1)
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let l = b.letter(mid)
+            if l == letter && (!must_end || b.ends(mid)) { return .Some(mid) }
+            if letter > l { lo = mid + 1 } else { hi = mid - 1 }
+        }
+        return .None
+    }
+    let e = node
+    while b.there(e) {
+        if b.letter(e) == letter && (!must_end || b.ends(e)) { return .Some(e) }
+        if b.last(e) { break }
+        e += 1
+    }
+    .None
+}
+
+@derive(Eq, Copy)
+priv enum Which { None, Words, Numbers }
+
+/// A place in the word lists: in the signs (opening bracket, word, full stop), and in the word itself.
+@derive(Eq, Copy)
+priv struct Place { which: Which, word: i64, sign: i64, signs: bool, after_word: bool }
+
+/// What a letter does to the places that a word has reached.
+@derive(Copy)
+priv struct Check { kind: Kind, ends: bool }
+
+/// Where a word comes from. Later ones count more.
+@derive(Eq, Copy)
+priv enum Kind { None, Signs, Free, Number, Word }
+
+priv fn Kind.rank(k: Kind) -> u64 { match k { .None => 0, .Signs => 1, .Free => 2, .Number => 6, .Word => 8 } }
+
+priv fn Books.of(b: Books, w: Which) -> view Book { if w is .Numbers { b.numbers } else { b.words } }
+
+/// All places where a word may begin.
+priv fn starts_of(b: Books) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let covered = false
+    if !b.signs.edges.is_empty() {
+        out.push(Place { which: .None, word: NOWHERE, sign: NOWHERE, signs: true, after_word: false })
+        covered = b.signs.follow(0, ANY, true) is .Some(_)
+    }
+    if !covered {
+        if !b.words.edges.is_empty() { out.push(Place { which: .Words, word: NOWHERE, sign: NOWHERE, signs: false, after_word: false }) }
+        if !b.numbers.edges.is_empty() { out.push(Place { which: .Numbers, word: NOWHERE, sign: NOWHERE, signs: false, after_word: false }) }
+    }
+    out
+}
+
+priv fn add_place(mut all: Vec<Place>, from: u64, p: Place) {
+    for i in from..all.len() { if all[i] == p { return } }
+    all.push(p)
+}
+
+/// Follows a letter from the places `all[from..to]`. The new places go to the end of `all`.
+priv fn follow_letter(b: Books, letters: [Letter], letter: u64, mut all: Vec<Place>, from: u64, to: u64) -> Check {
+    let kind = Kind.None
+    let ends = false
+    if letter == ANY { return Check { kind, ends } }
+    let start = all.len()
+    for i in from..to {
+        let p = all[i]
+        if p.which is .None {
+            let .Some(node) = b.signs.after(p.sign) else { continue }
+            if b.signs.follow(node, ANY, false) is .Some(slot) {
+                for w in [Which.Words, Which.Numbers] {
+                    let bk = b.of(w)
+                    let l = if w is .Numbers && letters[letter].digit { ANY } else { letter }
+                    let .Some(e) = bk.follow(0, l, false) else { continue }
+                    add_place(mut all, start, Place { which: w, word: e, sign: slot, signs: true, after_word: false })
+                    let k = if w is .Words { Kind.Word } else { Kind.Number }
+                    if k.rank() > kind.rank() { kind = k }
+                    if bk.ends(e) && b.signs.ends(slot) { ends = true }
+                }
+            }
+            if b.signs.follow(node, letter, false) is .Some(e) {
+                add_place(mut all, start, Place { which: .None, word: NOWHERE, sign: e, signs: true, after_word: false })
+                if kind is .None { kind = .Signs }
+                if b.signs.ends(e) { ends = true }
+            }
+            continue
+        }
+        let bk = b.of(p.which)
+        let k = if p.which is .Words { Kind.Word } else { Kind.Number }
+        if p.signs && bk.ends(p.word) {
+            // The word may be over, and a sign may follow.
+            if b.signs.after(p.sign) is .Some(node) {
+                if b.signs.follow(node, letter, false) is .Some(e) {
+                    add_place(mut all, start, Place { which: p.which, word: p.word, sign: e, signs: true, after_word: true })
+                    if k.rank() > kind.rank() { kind = k }
+                    if b.signs.ends(e) { ends = true }
+                }
+            }
+        }
+        if p.after_word { continue }
+        let .Some(node) = bk.after(p.word) else { continue }
+        let l = if p.which is .Numbers && letters[letter].digit { ANY } else { letter }
+        let .Some(e) = bk.follow(node, l, false) else { continue }
+        if k.rank() > kind.rank() { kind = k }
+        if bk.ends(e) && (!p.signs || b.signs.ends(p.sign)) { ends = true }
+        add_place(mut all, start, Place { which: p.which, word: e, sign: p.sign, signs: p.signs, after_word: false })
+    }
+    Check { kind, ends }
+}

@@ -1,0 +1,30 @@
+namespace ocr
+
+/// Below this mean, white on black is tried as well.
+priv const UPSIDE: f64 = 0.7
+
+/// Reads a picture of a single line of text. The words stand from left to right.
+pub fn read_line(m: Model, c: Curves, g: Gray) -> Vec<Word> {
+    if g.w == 0 || g.h == 0 { return [] }
+    let s = scale_to(g, m.height)
+    if s.w < 3 { return [] }
+    let shrunk = m.height.to_f64() / g.h.to_f64()
+    let best = run(m, c, network_input(s)) ?? Odds { w: 0, codes: m.of_code.len(), v: [] }
+    let mean = mean_of(best, m.blank)
+    if mean < UPSIDE {
+        for i in 0..s.px.len() { s.px[i] = 255 - s.px[i] }
+        if run(m, c, network_input(s)) is .Some(o) { if mean_of(o, m.blank) > mean { best = o } }
+    }
+    read_odds(m, best, 3.0 / shrunk)
+}
+
+/// How sure the network is of its letters, from 0 to 1.
+priv fn mean_of(o: Odds, blank: u64) -> f64 {
+    let (sum, n) = (0u64, 0u64)
+    for t in 0..o.w {
+        let top: u64 = 0
+        for c in 0..o.codes { if o.v[t * o.codes + c] > o.v[t * o.codes + top] { top = c } }
+        if top != blank { sum += (127.0 * o.v[t * o.codes + top]).to_u64(); n += 1 }
+    }
+    if n == 0 { 0.0 } else { sum.to_f64() / n.to_f64() / 127.0 }
+}

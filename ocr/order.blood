@@ -1,0 +1,95 @@
+/// Puts what stands from left to right in a picture into the order in which it is read.
+namespace ocr
+
+@derive(Eq, Copy)
+priv enum Side { Left, Right, Both, Neither }
+
+priv fn side_of(m: Model, w: Word) -> Side {
+    let (l, r) = (false, false)
+    for i in w.letters {
+        match m.letters[i.to_u64()].turn { .Left => l = true, .Right => r = true, _ => {} }
+    }
+    if l && r { .Both } else if l { .Left } else if r { .Right } else { .Neither }
+}
+
+/// A line is read from the right if its first word on the left is a right-to-left one, unless
+/// the last one isn't. In doubt, the greater number of words counts.
+priv fn from_right(words: [Side]) -> bool {
+    if words.is_empty() { return false }
+    let (l, r) = (0u64, 0u64)
+    for w in words { match w { .Left => l += 1, .Right => r += 1, _ => {} } }
+    if words[0] is .Right { return true }
+    if words[words.len() - 1] is .Left { return false }
+    r > l
+}
+
+/// The words in reading order, and for each one whether it is read from the right.
+priv fn in_order(words: [Side], right: bool) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    let n = words.len()
+    if !right {
+        // Runs of right-to-left words inside a left-to-right line are turned around.
+        let i: u64 = 0
+        while i < n {
+            if !(words[i] is .Right) { out.push((i, false)); i += 1; continue }
+            let j = i
+            let k = i
+            while k < n && !(words[k] is .Left) { if words[k] is .Right { j = k }; k += 1 }
+            k = j + 1
+            while k > i { k -= 1; out.push((k, true)) }
+            i = j + 1
+        }
+        return out
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !(words[i] is .Left) { out.push((i, true)); continue }
+        let j = i
+        let k = i
+        while k > 0 && !(words[k - 1] is .Right) { k -= 1; if words[k] is .Left { j = k } }
+        for x in j..=i { out.push((x, false)) }
+        i = j
+    }
+    out
+}
+
+/// The text of a word. Inside right-to-left text, numbers and Latin parts keep their own direction.
+/// Brackets need no care: the models name them by what they mean, not by how they look.
+priv fn text_of(m: Model, w: Word, right: bool) -> str {
+    let s = ""
+    if !right {
+        for i in w.letters { s.push(m.letters[i.to_u64()].text) }
+        return s
+    }
+    let n = w.letters.len()
+    let t: Vec<Turn> = []
+    for i in w.letters { t.push(m.letters[i.to_u64()].turn) }
+    // A point or a sign between two digits belongs to the number, and so do signs such as % beside it.
+    for i in 1..n { if i + 1 < n && t[i - 1] is .Digit && t[i + 1] is .Digit && (t[i] is .Sign || t[i] is .Point) { t[i] = .Digit } }
+    for i in 1..n { if t[i] is .Unit && t[i - 1] is .Digit { t[i] = .Digit } }
+    let i = n
+    while i > 1 { i -= 1; if t[i - 1] is .Unit && t[i] is .Digit { t[i - 1] = .Digit } }
+    let left: Vec<bool> = Vec.filled(n, false)
+    i = 0
+    while i < n {
+        if !(t[i] is .Left || t[i] is .Digit) { i += 1; continue }
+        let (last, j) = (i, i + 1)
+        while j < n && !(t[j] is .Right || t[j] is .Sign || t[j] is .Unit) { if t[j] is .Left || t[j] is .Digit { last = j }; j += 1 }
+        for k in i..=last { left[k] = true }
+        i = last + 1
+    }
+    i = n
+    while i > 0 {
+        if !left[i - 1] {
+            i -= 1
+            s.push(m.letters[w.letters[i].to_u64()].text)
+            continue
+        }
+        let j = i
+        while j > 0 && left[j - 1] { j -= 1 }
+        for k in j..i { s.push(m.letters[w.letters[k].to_u64()].text) }
+        i = j
+    }
+    s
+}

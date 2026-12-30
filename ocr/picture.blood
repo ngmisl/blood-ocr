@@ -1,0 +1,150 @@
+/// Brings a line of text to the size and the brightness that the network wants.
+namespace ocr
+
+/// Brightness of every point, row by row: 0 is black, 255 is white.
+pub struct Gray { pub w: u64, pub h: u64, pub px: Vec<u8> }
+
+/// Any picture as shades of grey. See-through parts count as white paper.
+pub fn gray_of(p: image.Image) -> Gray {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let px = Vec.with_capacity<u8>(w * h)
+    for i in 0..w * h {
+        let (r, g, b, a) = (p.pixels[4 * i].to_u32(), p.pixels[4 * i + 1].to_u32(), p.pixels[4 * i + 2].to_u32(), p.pixels[4 * i + 3].to_u32())
+        // The eye sees green best: the usual shares, as in Leptonica.
+        let v = (300 * r + 500 * g + 200 * b + 500) / 1000
+        px.push(((v * a + 255 * (255 - a) + 127) / 255).to_u8())
+    }
+    Gray { w, h, px }
+}
+
+/// Makes the picture `high` points high, and as wide as that needs.
+priv fn scale_to(g: Gray, high: u64) -> Gray requires g.w > 0 && g.h > 0 && high > 0 {
+    if g.h == high { return Gray { w: g.w, h: g.h, px: g.px.clone() } }
+    let f = high.to_f32() / g.h.to_f32()
+    // Half, a quarter and so on: taken in steps of two by two points.
+    if f == 0.5 || f == 0.25 || f == 0.125 || f == 0.0625 {
+        let s = halve(g)
+        while s.h > high { s = halve(s) }
+        return if f > 0.2 { sharpen(s, 1, 0.2) } else { s }
+    }
+    let w = std.num.max(1, (f * g.w.to_f32() + 0.5).to_u64())
+    let h = std.num.max(1, (f * g.h.to_f32() + 0.5).to_u64())
+    if f < 0.7 {
+        let s = shrink(g, w, h)
+        return if f > 0.2 { sharpen(s, 1, 0.2) } else { s }
+    }
+    // Leptonica rounds down when it makes a picture exactly two or four times as large.
+    let s = stretch(g, w, h, if f == 2.0 || f == 4.0 { 0 } else { 128 })
+    if f < 1.4 { sharpen(s, 2, 0.4) } else { s }
+}
+
+/// Every new point is the mean of the area it covers, counted in sixteenths of a point.
+priv fn shrink(g: Gray, w: u64, h: u64) -> Gray {
+    let (sx, sy) = (16.0 * g.w.to_f32() / w.to_f32(), 16.0 * g.h.to_f32() / h.to_f32())
+    let out = Vec.with_capacity<u8>(w * h)
+    for i in 0..h {
+        let (yu, yl) = ((sy * i.to_f32()).to_u64(), (sy.to_f64() * (i + 1).to_f64()).to_u64())
+        let (y0, fy0, y1, fy1) = (yu / 16, yu % 16, yl / 16, yl % 16)
+        for j in 0..w {
+            let (xu, xl) = ((sx * j.to_f32()).to_u64(), (sx.to_f64() * (j + 1).to_f64()).to_u64())
+            let (x0, fx0, x1, fx1) = (xu / 16, xu % 16, xl / 16, xl % 16)
+            if x1 + 2 > g.w || y1 + 2 > g.h { out.push(g.px[y0 * g.w + x0]); continue }
+            let (sum, area) = (0u64, 0u64)
+            for y in y0..=y1 {
+                let ty = if y == y0 { 16 - fy0 } else if y == y1 { fy1 } else { 16 }
+                for x in x0..=x1 {
+                    let part = ty * (if x == x0 { 16 - fx0 } else if x == x1 { fx1 } else { 16 })
+                    sum += part * g.px[y * g.w + x].to_u64()
+                    area += part
+                }
+            }
+            out.push(((sum + 128) / area).to_u8())
+        }
+    }
+    Gray { w, h, px: out }
+}
+
+priv fn halve(g: Gray) -> Gray {
+    let (w, h) = (std.num.max(1, g.w / 2), std.num.max(1, g.h / 2))
+    let out = Vec.with_capacity<u8>(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let (x1, y1) = (std.num.min(2 * x + 1, g.w - 1), std.num.min(2 * y + 1, g.h - 1))
+            let sum = g.px[2 * y * g.w + 2 * x].to_u32() + g.px[2 * y * g.w + x1].to_u32() + g.px[y1 * g.w + 2 * x].to_u32() + g.px[y1 * g.w + x1].to_u32()
+            out.push((sum / 4).to_u8())
+        }
+    }
+    Gray { w, h, px: out }
+}
+
+/// Every new point is mixed from the four around its place.
+priv fn stretch(g: Gray, w: u64, h: u64, extra: u64) -> Gray {
+    let (sx, sy) = (16.0 * g.w.to_f32() / w.to_f32(), 16.0 * g.h.to_f32() / h.to_f32())
+    let out = Vec.with_capacity<u8>(w * h)
+    for i in 0..h {
+        let ym = (sy * i.to_f32()).to_u64()
+        let (y0, fy) = (std.num.min(ym / 16, g.h - 1), ym % 16)
+        let y1 = std.num.min(y0 + 1, g.h - 1)
+        for j in 0..w {
+            let xm = (sx * j.to_f32()).to_u64()
+            let (x0, fx) = (std.num.min(xm / 16, g.w - 1), xm % 16)
+            let x1 = std.num.min(x0 + 1, g.w - 1)
+            let sum = (16 - fx) * (16 - fy) * g.px[y0 * g.w + x0].to_u64() + fx * (16 - fy) * g.px[y0 * g.w + x1].to_u64()
+                + (16 - fx) * fy * g.px[y1 * g.w + x0].to_u64() + fx * fy * g.px[y1 * g.w + x1].to_u64()
+            out.push(((sum + extra) / 256).to_u8())
+        }
+    }
+    Gray { w, h, px: out }
+}
+
+/// Adds a part of the difference to the mean of the surroundings. The rim stays as it is.
+priv fn sharpen(g: Gray, r: u64, part: f32) -> Gray {
+    let out = g.px.clone()
+    let n = 2 * r + 1
+    if g.w < n || g.h < n { return Gray { w: g.w, h: g.h, px: out } }
+    let share: f32 = 1.0 / (n * n).to_f32()
+    for y in r..g.h - r {
+        for x in r..g.w - r {
+            let sum: u32 = 0
+            for j in y - r..=y + r { for i in x - r..=x + r { sum += g.px[j * g.w + i].to_u32() } }
+            let v = g.px[y * g.w + x].to_f32()
+            let sharp = v + part * (v - share * sum.to_f32()) + 0.5
+            out[y * g.w + x] = std.num.clamp(sharp.to_i32(), 0, 255).to_u8()
+        }
+    }
+    Gray { w: g.w, h: g.h, px: out }
+}
+
+/// Black and white as they are in this line: from the dips and the peaks along its middle row.
+priv fn network_input(g: Gray) -> Grid {
+    let (dips, peaks) = (Vec.filled(256, 0u64), Vec.filled(256, 0u64))
+    let (nd, np) = (0u64, 0u64)
+    let row = g.h / 2 * g.w
+    if g.w >= 3 {
+        for x in 1..g.w - 1 {
+            let (a, b, c) = (g.px[row + x - 1], g.px[row + x], g.px[row + x + 1])
+            if (b < a && b <= c) || (b <= a && b < c) { dips[b.to_u64()] += 1; nd += 1 }
+            if (b > a && b >= c) || (b >= a && b > c) { peaks[b.to_u64()] += 1; np += 1 }
+        }
+    }
+    if nd == 0 { dips[0] = 1; nd = 1 }
+    if np == 0 { peaks[255] = 1; np = 1 }
+    let black = share_of(dips, nd, 0.25)
+    let half = (share_of(peaks, np, 0.75) - black) / 2.0
+    if half <= 0.0 { half = 1.0 }
+    let v = Vec.with_capacity<i8>(g.px.len())
+    for p in g.px {
+        let x = (p.to_f32() - black) / half - 1.0
+        v.push(std.num.clamp(rounded32(128.0 * x), -127, 127).to_i8())
+    }
+    Grid { w: g.w, h: g.h, d: 1, v }
+}
+
+/// The value that this share of all counted values lies below, with parts of a step.
+priv fn share_of(counts: [u64], total: u64, share: f64) -> f32 {
+    let target = std.f64.clamp(share * total.to_f64(), 1.0, total.to_f64())
+    let (sum, i) = (0u64, 0u64)
+    while i < 256 && sum.to_f64() < target { sum += counts[i]; i += 1 }
+    if i == 0 { return 0.0 }
+    (i.to_f64() - (sum.to_f64() - target) / counts[i - 1].to_f64()).to_f32()
+}

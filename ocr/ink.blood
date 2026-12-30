@@ -1,0 +1,350 @@
+/// What on a page is ink, and which bits of ink hang together.
+namespace ocr
+
+/// A stretch of ink in one row of points, `x0..x1`.
+@derive(Copy)
+priv struct Run { x0: u32, x1: u32, blob: u32 }
+
+/// Ink that hangs together: a letter, a dot, a part of an Arabic word.
+@derive(Copy)
+priv struct Blob { x0: i64, y0: i64, x1: i64, y1: i64, area: i64 }
+
+priv fn wide(b: Blob) -> i64 { b.x1 - b.x0 }
+priv fn high(b: Blob) -> i64 { b.y1 - b.y0 }
+
+priv struct Ink {
+    w: u64,
+    h: u64,
+    /// 0 for paper, 1 for ink, 2 for the rules of tables and forms.
+    on: Vec<u8>,
+    runs: Vec<Run>,
+    /// `runs[rows[y]..rows[y + 1]]` are those of row `y`.
+    rows: Vec<u64>,
+    blobs: Vec<Blob>,
+    /// How high letters usually are.
+    size: i64,
+}
+
+/// Ink is clearly darker than its surroundings, so shadows on a photo don't matter.
+priv fn find_ink(g: Gray) -> Vec<u8> {
+    let r = std.num.max(12, std.num.min(g.w, g.h) / 70)
+    let on = Vec.filled(g.w * g.h, 0u8)
+    let cols = Vec.filled(g.w, 0u32)
+    let rows: u32 = 0
+    for y in 0..std.num.min(r, g.h) { add_row(g, y, mut cols); rows += 1 }
+    for y in 0..g.h {
+        if y + r < g.h { add_row(g, y + r, mut cols); rows += 1 }
+        if y > r { drop_row(g, y - r - 1, mut cols); rows -= 1 }
+        let (sum, n) = (0u32, 0u32)
+        for x in 0..std.num.min(r, g.w) { sum += cols[x]; n += 1 }
+        for x in 0..g.w {
+            if x + r < g.w { sum += cols[x + r]; n += 1 }
+            if x > r { sum -= cols[x - r - 1]; n -= 1 }
+            let mean = sum / (n * rows)
+            let p = g.px[y * g.w + x].to_u32()
+            if p * 100 < mean * 82 && p + 12 < mean { on[y * g.w + x] = 1 }
+        }
+    }
+    on
+}
+
+priv fn add_row(g: Gray, y: u64, mut cols: Vec<u32>) { for x in 0..g.w { cols[x] += g.px[y * g.w + x].to_u32() } }
+priv fn drop_row(g: Gray, y: u64, mut cols: Vec<u32>) { for x in 0..g.w { cols[x] -= g.px[y * g.w + x].to_u32() } }
+
+/// The brightness of the paper: four fifths of the points are darker or the same.
+priv fn usual_brightness(g: Gray) -> u32 {
+    let count = Vec.filled(256, 0u64)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < g.px.len() { count[g.px[i].to_u64()] += 1; n += 1; i += 7 }
+    let sum: u64 = 0
+    for v in 0..256 { sum += count[v]; if sum * 5 >= n * 4 { return v.to_u32() } }
+    255
+}
+
+priv fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let r = i
+    while up[r.to_u64()] != r { r = up[r.to_u64()] }
+    let k = i
+    while up[k.to_u64()] != r { let next = up[k.to_u64()]; up[k.to_u64()] = r; k = next }
+    r
+}
+
+/// Collects the ink that hangs together, corners included.
+priv fn collect(w: u64, h: u64, move on: Vec<u8>) -> Ink {
+    let runs: Vec<Run> = []
+    let rows: Vec<u64> = [0]
+    let up: Vec<u32> = []
+    for y in 0..h {
+        let start = runs.len()
+        let above = if y == 0 { 0 } else { rows[y - 1] }
+        let k = above
+        let x: u64 = 0
+        let row = y * w
+        while x < w {
+            if on[row + x] != 1 { x += 1; continue }
+            let from = x
+            while x < w && on[row + x] == 1 { x += 1 }
+            let id = NO_BLOB
+            while k < start && runs[k].x1.to_u64() < from { k += 1 }
+            let j = k
+            while j < start && runs[j].x0.to_u64() <= x {
+                let t = top_of(mut up, runs[j].blob)
+                if id == NO_BLOB { id = t } else if t != id { up[t.to_u64()] = id }
+                j += 1
+            }
+            if id == NO_BLOB { id = up.len().to_u32(); up.push(id) }
+            runs.push(Run { x0: from.to_u32(), x1: x.to_u32(), blob: id })
+        }
+        rows.push(runs.len())
+    }
+    let name = Vec.filled(up.len(), NO_BLOB)
+    let blobs: Vec<Blob> = []
+    for y in 0..h {
+        for k in rows[y]..rows[y + 1] {
+            let t = top_of(mut up, runs[k].blob)
+            if name[t.to_u64()] == NO_BLOB {
+                name[t.to_u64()] = blobs.len().to_u32()
+                blobs.push(Blob { x0: runs[k].x0.to_i64(), y0: y.to_i64(), x1: runs[k].x1.to_i64(), y1: y.to_i64() + 1, area: 0 })
+            }
+            let i = name[t.to_u64()]
+            runs[k].blob = i
+            let b = blobs[i.to_u64()]
+            blobs[i.to_u64()] = Blob { x0: std.num.min(b.x0, runs[k].x0.to_i64()), y0: b.y0, x1: std.num.max(b.x1, runs[k].x1.to_i64()), y1: y.to_i64() + 1, area: b.area + (runs[k].x1 - runs[k].x0).to_i64() }
+        }
+    }
+    let size = usual_size(blobs, h)
+    Ink { w, h, on, runs, rows, blobs, size }
+}
+
+priv const NO_BLOB: u32 = 0xFFFFFFFF
+
+/// The height of an ordinary letter: half of all ink is in blobs up to this height.
+priv fn usual_size(blobs: [Blob], h: u64) -> i64 {
+    let most = std.num.max(40, h.to_i64() / 8)
+    let count = Vec.filled(most.to_u64() + 1, 0i64)
+    let all: i64 = 0
+    for b in blobs {
+        let (w, t) = (wide(b), high(b))
+        if t < 5 || t > most || w > 12 * t || w < 2 || b.area * 12 < w * t { continue }
+        count[t.to_u64()] += b.area
+        all += b.area
+    }
+    if all == 0 { return 0 }
+    let sum: i64 = 0
+    for t in 0..count.len() { sum += count[t]; if sum * 2 >= all { return t.to_i64() } }
+    0
+}
+
+/// Marks the long thin rules of tables and forms, so that they don't tie the letters together.
+/// A rule may be rough: it may leave its row by one point and have small holes.
+priv fn mark_rules(mut on: Vec<u8>, w: u64, h: u64, size: i64) {
+    let thin = (size / 3 + 2).to_u64()
+    mark_along(mut on, (w, h), (1, w), std.num.max(40, 8 * size).to_u64(), thin)
+    mark_along(mut on, (h, w), (w, 1), std.num.max(30, 3 * size).to_u64(), thin)
+}
+
+/// `long` points along the rule and `wide` across it; `go` and `side` say how far these are apart in `on`.
+priv fn mark_along(mut on: Vec<u8>, room: (u64, u64), steps: (u64, u64), far: u64, thin: u64) {
+    let (long, wide) = room
+    let (go, side) = steps
+    for v in 1..wide - 1 {
+        let row = v * side
+        let u: u64 = 0
+        while u < long {
+            if on[row + u * go] == 0 { u += 1; continue }
+            let (from, end, inked) = (u, u + 1, 1u64)
+            u += 1
+            while u < long && u < end + 3 {
+                let i = row + u * go
+                if on[i] != 0 || on[i - side] != 0 || on[i + side] != 0 { end = u + 1; inked += 1 }
+                u += 1
+            }
+            // Small letters that nearly touch have more holes between them.
+            if end - from < far || inked * 100 < (end - from) * 95 { continue }
+            // Thin at most places, so it is no large letter and no picture.
+            let ok: u64 = 0
+            for k in 1..16 { if thickness(on, row + (from + (end - from) * k / 16) * go, side, v, wide) <= thin { ok += 1 } }
+            if ok < 12 { continue }
+            for n in from..end { for i in [row + n * go - side, row + n * go, row + n * go + side] { if on[i] != 0 { on[i] = 2 } } }
+        }
+    }
+}
+
+/// How thick the ink is at a point, across the rule.
+priv fn thickness(on: [u8], i: u64, side: u64, v: u64, wide: u64) -> u64 {
+    let n: u64 = 0
+    let k: u64 = 1
+    while v >= k && k < 60 && on[i - k * side] != 0 { n += 1; k += 1 }
+    k = 1
+    while v + k < wide && k < 60 && on[i + k * side] != 0 { n += 1; k += 1 }
+    n + 1
+}
+
+/// The page in tiles a third of a letter high: how bright each one is, and the paper around it.
+priv struct Tiles { t: u64, w: u64, h: u64, mean: Vec<u32>, paper: Vec<u32> }
+
+priv fn tiles_of(g: Gray, size: i64) -> Option<Tiles> {
+    if size == 0 { return .None }
+    let t = std.num.max(4, size / 3).to_u64()
+    let (tw, th) = (g.w / t, g.h / t)
+    if tw < 4 || th < 4 { return .None }
+    let mean = Vec.filled(tw * th, 0u32)
+    for y in 0..th * t { let r = y / t * tw; for x in 0..tw * t { mean[r + x / t] += g.px[y * g.w + x].to_u32() } }
+    let n = (t * t).to_u32()
+    for i in 0..mean.len() { mean[i] = mean[i] / n }
+    // The paper around: the brightest tile nearby, by blocks.
+    let b = std.num.max(tw, th) / 10 + 1
+    let (bw, bh) = (tw / b + 1, th / b + 1)
+    let top = Vec.filled(bw * bh, 0u32)
+    for y in 0..th { for x in 0..tw { let i = y / b * bw + x / b; top[i] = std.num.max(top[i], mean[y * tw + x]) } }
+    let near = Vec.filled(bw * bh, 0u32)
+    for y in 0..bh { for x in 0..bw { for v in std.num.max(y, 1) - 1..std.num.min(y + 2, bh) { for u in std.num.max(x, 1) - 1..std.num.min(x + 2, bw) { near[y * bw + x] = std.num.max(near[y * bw + x], top[v * bw + u]) } } } }
+    let paper: Vec<u32> = []
+    for y in 0..th { for x in 0..tw { paper.push(near[y / b * bw + x / b]) } }
+    .Some(Tiles { t, w: tw, h: th, mean, paper })
+}
+
+/// Tiles that hang together and are darker than so many hundredths of the paper.
+priv fn areas_below(t: Tiles, share: u32) -> Ink {
+    let dark: Vec<u8> = []
+    for i in 0..t.mean.len() { dark.push(if t.mean[i] * 100 < t.paper[i] * share { 1u8 } else { 0u8 }) }
+    collect(t.w, t.h, dark)
+}
+
+@derive(Copy)
+priv struct Zone { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+/// Where pictures are: large areas without paper between the parts.
+priv fn find_pictures(g: Gray, size: i64) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return out } }
+    let t = tiles.t.to_i64()
+    for a in areas_below(tiles, 85).blobs {
+        if wide(a) * t >= 4 * size && high(a) * t >= 4 * size && a.area * 10 >= 5 * wide(a) * high(a) { out.push(Zone { x0: a.x0 * t - size, y0: a.y0 * t - size, x1: a.x1 * t + size, y1: a.y1 * t + size }) }
+    }
+    out
+}
+
+/// Turns light letters on dark ground, as in the head of many tables, into dark ones on light ground.
+priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
+    let tiles = match tiles_of(g, size) { .Some(x) => x, .None => { return false } }
+    let t = tiles.t
+    let areas = areas_below(tiles, 60)
+    let any = false
+    for a in areas.blobs {
+        let (w, h) = (wide(a), high(a))
+        if w * t.to_i64() < 3 * size || h * t.to_i64() < size || a.area * 10 < 6 * w * h { continue }
+        let light = tiles.paper[a.y0.to_u64() * tiles.w + a.x0.to_u64()]
+        let (x0, x1) = (a.x0.to_u64() * t, a.x1.to_u64() * t)
+        let (y0, y1) = (a.y0.to_u64() * t, a.y1.to_u64() * t)
+        while y0 > 0 && y0 + t > a.y0.to_u64() * t && row_mean(g, y0 - 1, x0, x1) * 100 < light * 70 { y0 -= 1 }
+        while y1 < g.h && y1 < a.y1.to_u64() * t + t && row_mean(g, y1, x0, x1) * 100 < light * 70 { y1 += 1 }
+        while x0 > 0 && x0 + t > a.x0.to_u64() * t && column_mean(g, x0 - 1, y0, y1) * 100 < light * 70 { x0 -= 1 }
+        while x1 < g.w && x1 < a.x1.to_u64() * t + t && column_mean(g, x1, y0, y1) * 100 < light * 70 { x1 += 1 }
+        let count = Vec.filled(256, 0u64)
+        for y in y0..y1 { for x in x0..x1 { count[g.px[y * g.w + x].to_u64()] += 1 } }
+        let (ground, sum) = (0u32, 0u64)
+        for v in 0..256 { sum += count[v]; if sum * 2 >= (y1 - y0) * (x1 - x0) { ground = v.to_u32(); break } }
+        // Small bold letters make dark tiles too, but no dark ground from edge to edge.
+        let rim = std.num.max(std.num.max(row_mean(g, y0, x0, x1), row_mean(g, y1 - 1, x0, x1)), std.num.max(column_mean(g, x0, y0, y1), column_mean(g, x1 - 1, y0, y1)))
+        if ground * 100 > light * 60 || rim * 100 > light * 75 { continue }
+        for y in y0..y1 { for x in x0..x1 {
+            let i = y * g.w + x
+            let p = g.px[i].to_u32()
+            g.px[i] = if p <= ground { light.to_u8() } else { (light - std.num.min(light, p - ground)).to_u8() }
+        } }
+        any = true
+    }
+    any
+}
+
+priv fn row_mean(g: Gray, y: u64, x0: u64, x1: u64) -> u32 { let s: u64 = 0; for x in x0..x1 { s += g.px[y * g.w + x].to_u64() }; (s / (x1 - x0)).to_u32() }
+priv fn column_mean(g: Gray, x: u64, y0: u64, y1: u64) -> u32 { let s: u64 = 0; for y in y0..y1 { s += g.px[y * g.w + x].to_u64() }; (s / (y1 - y0)).to_u32() }
+
+priv fn ink_without_rules(move first: Ink) -> Ink {
+    if first.size == 0 { return first }
+    let (w, h, size) = (first.w, first.h, first.size)
+    let on = std.mem.take(mut first.on)
+    mark_rules(mut on, w, h, size)
+    collect(w, h, on)
+}
+
+/// By how much the page is askew, in degrees. The lines of text are sharpest where their feet
+/// fall on the fewest rows.
+priv fn slant_of(ink: Ink) -> f64 {
+    let feet: Vec<(f64, f64)> = []
+    for b in ink.blobs {
+        let t = high(b)
+        if t * 2 < ink.size || t > 2 * ink.size || wide(b) > 8 * t { continue }
+        feet.push(((b.x0 + b.x1).to_f64() / 2.0, b.y1.to_f64()))
+    }
+    if feet.len() < 20 { return 0.0 }
+    // Some thousand are enough.
+    let step = feet.len() / 4000 + 1
+    let bin = std.f64.max(2.0, ink.size.to_f64() / 5.0)
+    let (best, top) = (0.0f64, sharpness(feet, step, ink, bin, 0.0) * 1.03)
+    let a: f64 = -12.0
+    while a <= 12.0 {
+        let s = sharpness(feet, step, ink, bin, a)
+        if s > top { top = s; best = a }
+        a += 0.25
+    }
+    if best == 0.0 { a = 0.0 } else { a = best }
+    for d in [0.12f64, 0.06, 0.03] {
+        for k in [-1.0f64, 1.0] { let s = sharpness(feet, step, ink, bin / 2.0, a + k * d); if s > sharpness(feet, step, ink, bin / 2.0, best) { best = a + k * d } }
+        a = best
+    }
+    best
+}
+
+priv fn sharpness(feet: [(f64, f64)], step: u64, ink: Ink, bin: f64, angle: f64) -> f64 {
+    let t = std.f64.tan(angle / 57.29577951308232)
+    let shift = std.f64.abs(t) * ink.w.to_f64()
+    let count = Vec.filled(((ink.h.to_f64() + 2.0 * shift) / bin).to_u64() + 3, 0u32)
+    let i: u64 = 0
+    while i < feet.len() {
+        let (x, y) = feet[i]
+        count[((y - x * t + shift) / bin).to_u64()] += 1
+        i += step
+    }
+    let sum: f64 = 0.0
+    for k in 1..count.len() { let c = (count[k] + count[k - 1]).to_f64(); sum += c * c }
+    sum
+}
+
+/// Turns the page back by `angle` degrees.
+priv fn turn_back(g: Gray, angle: f64) -> Gray {
+    let a = angle / 57.29577951308232
+    let (s, c) = (std.f64.sin(a), std.f64.cos(a))
+    let paper = usual_brightness(g).to_u8()
+    let (mx, my) = (g.w.to_f64() / 2.0, g.h.to_f64() / 2.0)
+    let out = Vec.filled(g.w * g.h, paper)
+    // In parts of 1/65536 of a point, whole numbers only.
+    let (dx, dy) = ((c * 65536.0).to_i64(), (s * 65536.0).to_i64())
+    for y in 0..g.h {
+        let v = y.to_f64() - my
+        let fx = ((mx - c * mx - s * v) * 65536.0).to_i64()
+        let fy = ((my - s * mx + c * v) * 65536.0).to_i64()
+        for x in 0..g.w {
+            let (ix, iy) = (fx >> 16, fy >> 16)
+            if ix >= 0 && iy >= 0 && ix + 1 < g.w.to_i64() && iy + 1 < g.h.to_i64() {
+                let i = iy.to_u64() * g.w + ix.to_u64()
+                let (px, py) = ((fx & 0xFFFF) >> 8, (fy & 0xFFFF) >> 8)
+                let top = g.px[i].to_i64() * (256 - px) + g.px[i + 1].to_i64() * px
+                let low = g.px[i + g.w].to_i64() * (256 - px) + g.px[i + g.w + 1].to_i64() * px
+                out[y * g.w + x] = ((top * (256 - py) + low * py + 32768) >> 16).to_u8()
+            }
+            fx += dx
+            fy += dy
+        }
+    }
+    Gray { w: g.w, h: g.h, px: out }
+}
+
+/// A quarter turn to the right.
+priv fn quarter(g: Gray) -> Gray {
+    let out = Vec.filled(g.w * g.h, 0u8)
+    for y in 0..g.h { for x in 0..g.w { out[x * g.h + (g.h - 1 - y)] = g.px[y * g.w + x] } }
+    Gray { w: g.h, h: g.w, px: out }
+}

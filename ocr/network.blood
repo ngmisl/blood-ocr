@@ -1,0 +1,194 @@
+/// Runs the network over a line of text. All sums are the ones that Tesseract makes, in whole
+/// numbers, so that the trained models see what they were trained on.
+namespace ocr
+
+/// Points in rows, `d` numbers each. 127 stands for 1.
+priv struct Grid { w: u64, h: u64, d: u64, v: Vec<i8> }
+
+/// For every place along the line, how likely each code is.
+priv struct Odds { w: u64, codes: u64, v: Vec<f32> }
+
+priv const NO_ODDS: str = "the network has no end"
+
+/// Tables of the two curves, 256 steps for each unit, as in Tesseract.
+priv struct Curves { tanh: Vec<f32>, gate: Vec<f32> }
+
+priv const CURVE: u64 = 4096
+
+priv fn curves() -> Curves {
+    let c = Curves { tanh: [], gate: [] }
+    for i in 0..CURVE {
+        let x = i.to_f64() / 256.0
+        c.tanh.push(std.f64.tanh(x).to_f32())
+        c.gate.push((1.0 / (1.0 + std.f64.exp(-x))).to_f32())
+    }
+    c
+}
+
+@inline priv fn on_curve(t: [f32], x: f32) -> f32 {
+    let y = x * 256.0
+    if y >= 4095.0 { return 1.0 }
+    let i = y.to_u64()
+    t[i] + (t[i + 1] - t[i]) * (y - i.to_f32())
+}
+@inline priv fn tanh_of(c: Curves, x: f32) -> f32 { if x < 0.0 { -on_curve(c.tanh, -x) } else { on_curve(c.tanh, x) } }
+@inline priv fn gate_of(c: Curves, x: f32) -> f32 { if x < 0.0 { 1.0 - on_curve(c.gate, -x) } else { on_curve(c.gate, x) } }
+
+@inline priv fn small(x: f32) -> i8 { std.num.clamp(rounded32(x * 127.0), -127, 127).to_i8() }
+
+/// `out = weights * row`. `row` is filled up with zeros to whole blocks of 16.
+priv fn times(m: Weights, row: [i8], mut out: Vec<f32>) requires row.len() >= m.stride && out.len() >= m.outs {
+    let blocks = m.stride / 16
+    for o in 0..m.outs {
+        let sum = std.simd.i32x4.splat(0)
+        let base = o * m.stride
+        for k in 0..blocks {
+            sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load_slice(m.w, base + 16 * k), std.simd.i8x16.load_slice(row, 16 * k))
+        }
+        out[o] = (std.simd.i32x4.reduce_add(sum) + m.bias[o]).to_f32() * m.unit[o]
+    }
+}
+
+/// `None` if the network doesn't end in odds.
+priv fn run(m: Model, c: Curves, move g: Grid) -> Option<Odds> {
+    let now = g
+    let chance = m.seed
+    // The picture has used up no noise yet: its height is exactly what the network wants.
+    for s in m.steps {
+        now = match s {
+            .Around { x, y } => around(now, x, y, mut chance),
+            .Largest { x, y } => largest(now, x, y),
+            .Flip => flip(now),
+            .Swap => swap(now),
+            .Memory { ins, outs, last, cell, enter, keep, leave } => memory(now, c, ins, outs, last, cell, enter, keep, leave),
+            .Tanh { weights } => squash(now, c, weights),
+            .Odds { weights } => return .Some(odds(now, weights)),
+        }
+    }
+    .None
+}
+
+priv fn around(g: Grid, rx: u64, ry: u64, mut chance: u64) -> Grid {
+    let (nx, ny) = (2 * rx + 1, 2 * ry + 1)
+    let d = g.d * nx * ny
+    let v = Vec.filled(g.w * g.h * d, 0i8)
+    let at: u64 = 0
+    for y in 0..g.h {
+        for x in 0..g.w {
+            for i in 0..nx {
+                for j in 0..ny {
+                    // Column by column, and noise in the same order as Tesseract: a missing
+                    // column gets all of its noise at once.
+                    let inside = x + i >= rx && x + i < g.w + rx && y + j >= ry && y + j < g.h + ry
+                    if inside {
+                        let from = ((y + j - ry) * g.w + x + i - rx) * g.d
+                        for k in 0..g.d { v[at] = g.v[from + k]; at += 1 }
+                    } else {
+                        for _ in 0..g.d { v[at] = noise(mut chance); at += 1 }
+                    }
+                }
+            }
+        }
+    }
+    Grid { w: g.w, h: g.h, d, v }
+}
+
+priv fn largest(g: Grid, sx: u64, sy: u64) -> Grid {
+    let (w, h) = (g.w / sx, g.h / sy)
+    let v = Vec.filled(w * h * g.d, -128i8)
+    for y in 0..h * sy {
+        for x in 0..w * sx {
+            let (from, to) = ((y * g.w + x) * g.d, ((y / sy) * w + x / sx) * g.d)
+            for k in 0..g.d { if g.v[from + k] > v[to + k] { v[to + k] = g.v[from + k] } }
+        }
+    }
+    Grid { w, h, d: g.d, v }
+}
+
+priv fn flip(g: Grid) -> Grid {
+    let v = Vec.filled(g.v.len(), 0i8)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let (from, to) = ((y * g.w + x) * g.d, (y * g.w + g.w - 1 - x) * g.d)
+            for k in 0..g.d { v[to + k] = g.v[from + k] }
+        }
+    }
+    Grid { w: g.w, h: g.h, d: g.d, v }
+}
+
+priv fn swap(g: Grid) -> Grid {
+    let v = Vec.filled(g.v.len(), 0i8)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let (from, to) = ((y * g.w + x) * g.d, (x * g.h + y) * g.d)
+            for k in 0..g.d { v[to + k] = g.v[from + k] }
+        }
+    }
+    Grid { w: g.h, h: g.w, d: g.d, v }
+}
+
+priv fn squash(g: Grid, c: Curves, m: Weights) -> Grid {
+    let n = g.w * g.h
+    let v = Vec.filled(n * m.outs, 0i8)
+    let row = Vec.filled(m.stride, 0i8)
+    let sums = Vec.filled(m.outs, 0.0f32)
+    for t in 0..n {
+        for k in 0..g.d { row[k] = g.v[t * g.d + k] }
+        times(m, row, mut sums)
+        for o in 0..m.outs { v[t * m.outs + o] = small(tanh_of(c, sums[o])) }
+    }
+    Grid { w: g.w, h: g.h, d: m.outs, v }
+}
+
+/// Goes along each row and carries a state from point to point. What it hands on at a point
+/// is part of what it reads at the next one.
+priv fn memory(g: Grid, c: Curves, ins: u64, outs: u64, last: bool, cell: Weights, enter: Weights, keep: Weights, leave: Weights) -> Grid {
+    let wide = if last { 1 } else { g.w }
+    let v = Vec.filled(wide * g.h * outs, 0i8)
+    let row = Vec.filled(cell.stride, 0i8)
+    let state = Vec.filled(outs, 0.0f32)
+    let (a, b, k, l) = (Vec.filled(outs, 0.0f32), Vec.filled(outs, 0.0f32), Vec.filled(outs, 0.0f32), Vec.filled(outs, 0.0f32))
+    for y in 0..g.h {
+        for o in 0..outs { state[o] = 0.0; row[ins + o] = 0 }
+        for x in 0..g.w {
+            let from = (y * g.w + x) * ins
+            for i in 0..ins { row[i] = g.v[from + i] }
+            times(cell, row, mut a)
+            times(enter, row, mut b)
+            times(keep, row, mut k)
+            times(leave, row, mut l)
+            let put = !last || x + 1 == g.w
+            let to = if last { y } else { y * g.w + x }
+            for o in 0..outs {
+                let held = state[o] * gate_of(c, k[o]) + tanh_of(c, a[o]) * gate_of(c, b[o])
+                held = std.f32.clamp(held, -100.0, 100.0)
+                state[o] = held
+                let shown = small(tanh_of(c, held) * gate_of(c, l[o]))
+                row[ins + o] = shown
+                if put { v[to * outs + o] = shown }
+            }
+        }
+    }
+    Grid { w: wide, h: g.h, d: outs, v }
+}
+
+priv fn odds(g: Grid, m: Weights) -> Odds {
+    let n = g.w * g.h
+    let v = Vec.filled(n * m.outs, 0.0f32)
+    let row = Vec.filled(m.stride, 0i8)
+    let sums = Vec.filled(m.outs, 0.0f32)
+    for t in 0..n {
+        for k in 0..g.d { row[k] = g.v[t * g.d + k] }
+        times(m, row, mut sums)
+        let top = sums[0]
+        for x in sums { if x > top { top = x } }
+        let total: f32 = 0.0
+        for o in 0..m.outs {
+            let p = std.f32.exp(std.f32.clamp(sums[o] - top, -86.0, 0.0))
+            sums[o] = p
+            total += p
+        }
+        for o in 0..m.outs { v[t * m.outs + o] = sums[o] / total }
+    }
+    Odds { w: n, codes: m.outs, v }
+}

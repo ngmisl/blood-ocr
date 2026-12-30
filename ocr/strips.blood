@@ -1,0 +1,241 @@
+/// Finds the pieces of text on a page: a line in a column, or what stands in a cell of a table.
+namespace ocr
+
+priv struct Strip {
+    x0: i64, x1: i64,
+    /// From the tops of the tall letters to the feet of the low ones.
+    y0: i64, y1: i64,
+    /// Where most letters stand.
+    base: i64,
+    letters: u64,
+}
+
+priv struct Strips { list: Vec<Strip>, of_blob: Vec<u32> }
+
+priv const NO_STRIP: u32 = 0xFFFFFFFF
+
+priv fn meet(a0: i64, a1: i64, b0: i64, b1: i64) -> i64 { std.num.min(a1, b1) - std.num.max(a0, b0) }
+
+priv fn is_letter(b: Blob, size: i64) -> bool {
+    let (w, h) = (wide(b), high(b))
+    h * 10 >= size * 4 && h <= 6 * size && w <= 40 * h && !(w > 6 * h && h * 3 < size)
+}
+
+/// The widest blank between two words, in tenths of the size.
+priv const GAP: i64 = 16
+
+priv fn rule_between(ink: Ink, x0: i64, x1: i64, y: i64) -> bool {
+    let row = y.to_u64() * ink.w
+    for x in x0..std.num.max(x0, x1) { if ink.on[row + x.to_u64()] == 2 { return true } }
+    false
+}
+
+priv fn find_strips(ink: Ink, tune: [f64]) -> Strips {
+    let n = ink.blobs.len()
+    let of_blob = Vec.filled(n, NO_STRIP)
+    let size = ink.size
+    if size == 0 { return Strips { list: [], of_blob } }
+    let ids: Vec<u32> = []
+    for i in 0..n { if is_letter(ink.blobs[i], size) { ids.push(i.to_u32()) } }
+    ids.sort_by { (a: u32, b: u32) -> Ordering => ink.blobs[a.to_u64()].x0.cmp(ink.blobs[b.to_u64()].x0) }
+    let up: Vec<u32> = []
+    for i in 0..n { up.push(i.to_u32()) }
+    // Letters side by side belong together. A gap somewhat wider than a letter is high is still a blank
+    // between words, unless a rule stands in it.
+    for i in 0..ids.len() {
+        let a = ink.blobs[ids[i].to_u64()]
+        let j = i + 1
+        while j < ids.len() {
+            let b = ink.blobs[ids[j].to_u64()]
+            let far = GAP * std.num.max(size, std.num.max(high(a), std.num.min(high(b), 2 * high(a))))
+            if (b.x0 - a.x1) * 10 > GAP * 6 * size { break }
+            j += 1
+            if (b.x0 - a.x1) * 10 > far { continue }
+            let (small, large) = (std.num.min(high(a), high(b)), std.num.max(high(a), high(b)))
+            if large > 4 * small || meet(a.y0, a.y1, b.y0, b.y1) * 10 < 4 * small { continue }
+            let (p, q) = (top_of(mut up, ids[i]), top_of(mut up, ids[j - 1]))
+            if p != q && !rule_between(ink, a.x1, b.x0, (std.num.max(a.y0, b.y0) + std.num.min(a.y1, b.y1)) / 2) { up[q.to_u64()] = p }
+        }
+    }
+    let list: Vec<Strip> = []
+    for i in ids {
+        let t = top_of(mut up, i).to_u64()
+        if of_blob[t] == NO_STRIP { of_blob[t] = list.len().to_u32(); list.push(Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: 0 }) }
+        of_blob[i.to_u64()] = of_blob[t]
+    }
+    let groups: Vec<Vec<u32>> = []
+    for _ in list { groups.push([]) }
+    for i in ids { groups[of_blob[i.to_u64()].to_u64()].push(i) }
+    for s in 0..list.len() { list[s] = measure(ink, groups[s]) }
+    join_strips(mut list, mut groups, ink)
+    for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
+    add_dots(ink, mut list, mut of_blob)
+    give_room(mut list, size, tune)
+    Strips { list, of_blob }
+}
+
+priv fn measure(ink: Ink, ids: [u32]) -> Strip {
+    let highs: Vec<i64> = []
+    for i in ids { highs.push(high(ink.blobs[i.to_u64()])) }
+    highs.sort()
+    // A blob much higher than the rest is a bracket, or two lines that touch.
+    let usual = highs[highs.len() * 3 / 4]
+    let s = Strip { x0: std.i64.MAX, x1: 0, y0: std.i64.MAX, y1: 0, base: 0, letters: ids.len() }
+    let feet: Vec<i64> = []
+    for i in ids {
+        let b = ink.blobs[i.to_u64()]
+        s.x0 = std.num.min(s.x0, b.x0)
+        s.x1 = std.num.max(s.x1, b.x1)
+        if high(b) * 10 > 22 * usual { continue }
+        s.y0 = std.num.min(s.y0, b.y0)
+        s.y1 = std.num.max(s.y1, b.y1)
+        feet.push(b.y1)
+    }
+    feet.sort()
+    s.base = feet[feet.len() / 2]
+    s
+}
+
+/// Pieces of one line that the letters alone didn't bring together.
+priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
+    let again = true
+    while again {
+        again = false
+        let a: u64 = 0
+        while a < list.len() {
+            let b = a + 1
+            while b < list.len() {
+                let (p, q) = (list[a], list[b])
+                let (hp, hq) = (p.y1 - p.y0, q.y1 - q.y0)
+                let gap = -meet(p.x0, p.x1, q.x0, q.x1)
+                let level = meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 6 * std.num.min(hp, hq) && std.num.max(hp, hq) <= 3 * std.num.min(hp, hq)
+                // Dots and signs of Arabic letters, right above or below them.
+                let sign = std.num.min(hp, hq) * 10 < 6 * std.num.max(hp, hq) && gap * 3 < -ink.size && -meet(p.y0, p.y1, q.y0, q.y1) * 4 < std.num.max(hp, hq) && std.num.min(p.x1 - p.x0, q.x1 - q.x0) < 2 * ink.size && std.num.max(p.letters, q.letters) > 2
+                if sign || level && gap * 10 <= GAP * ink.size && !rule_between(ink, std.num.min(p.x1, q.x1), std.num.max(p.x0, q.x0), (std.num.max(p.y0, q.y0) + std.num.min(p.y1, q.y1)) / 2) {
+                    let more = std.mem.take(mut groups[b])
+                    for i in more { groups[a].push(i) }
+                    list[a] = measure(ink, groups[a])
+                    let end = list.len() - 1
+                    list.swap(b, end)
+                    groups.swap(b, end)
+                    list.truncate(end)
+                    groups.truncate(end)
+                    again = true
+                } else { b += 1 }
+            }
+            a += 1
+        }
+    }
+}
+
+/// Dots, commas and accents go to the piece they are next to. A dash on its own is a piece too.
+priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
+    let size = ink.size
+    let whole = list.len()
+    for i in 0..ink.blobs.len() {
+        let b = ink.blobs[i]
+        if of_blob[i] != NO_STRIP || b.area < 3 || high(b) > 2 * size || wide(b) > 4 * size { continue }
+        let (best, near) = (NO_STRIP, std.i64.MAX)
+        for s in 0..whole {
+            let t = list[s]
+            let high = t.y1 - t.y0
+            let side = std.num.max(0, -meet(b.x0, b.x1, t.x0, t.x1))
+            let off = std.num.max(0, -meet(b.y0, b.y1, t.y0, t.y1))
+            if side * 10 > 8 * high || off * 10 > 4 * high { continue }
+            if 2 * off + side < near { near = 2 * off + side; best = s.to_u32() }
+        }
+        if best != NO_STRIP {
+            of_blob[i] = best
+            let s = best.to_u64()
+            // Dots and signs above and below Arabic letters need room, specks don't.
+            let sign = std.num.max(wide(b), high(b)) * 6 >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
+            let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0), std.num.max(list[s].y1, b.y1)) } else { (list[s].y0, list[s].y1) }
+            list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, ..list[s] }
+        } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) && !in_dashes(ink, i) {
+            let mid = (b.y0 + b.y1) / 2
+            of_blob[i] = list.len().to_u32()
+            list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1 })
+        }
+    }
+}
+
+/// Is it one of many dashes in a row, a dashed rule?
+priv fn in_dashes(ink: Ink, i: u64) -> bool {
+    let a = ink.blobs[i]
+    for b in ink.blobs { if b.x0 != a.x0 && high(b) * 3 < ink.size && meet(a.y0, a.y1, b.y0, b.y1) > 0 && -meet(a.x0, a.x1, b.x0, b.x1) < 2 * wide(a) && wide(b) * 2 > wide(a) && wide(b) < 2 * wide(a) { return true } }
+    false
+}
+
+/// The network wants to see a line with the room for tall and for low letters, also where there are
+/// none, as with "2026". The neighbours in the same row know how much that is.
+priv fn give_room(mut list: Vec<Strip>, size: i64, tune: [f64]) {
+    let seen: Vec<(i64, i64)> = []
+    for s in list { seen.push((s.y0, s.y1)) }
+    for a in 0..list.len() {
+        let high = seen[a].1 - seen[a].0
+        let (y0, y1) = seen[a]
+        for b in 0..list.len() {
+            let other = seen[b].1 - seen[b].0
+            if a == b || other * 10 > 17 * high || meet(seen[a].0, seen[a].1, seen[b].0, seen[b].1) * 10 < 8 * high { continue }
+            if std.num.max(list[a].base - list[b].base, list[b].base - list[a].base) * 6 > high { continue }
+            y0 = std.num.min(y0, seen[b].0)
+            y1 = std.num.max(y1, seen[b].1)
+        }
+        // Nothing hangs below the line: leave room for it.
+        let low = y1 - list[a].base
+        let tall = list[a].base - y0
+        if low * 5 < tall { y1 = list[a].base + scaled(tall, tune[3]) }
+        if tall * 10 < size * 9 && (seen[a].1 - seen[a].0) * 10 < size * 9 && high * 2 > size { y0 = std.num.min(y0, list[a].base - scaled(size, tune[4])) }
+        list[a].y0 = y0
+        list[a].y1 = y1
+    }
+}
+
+priv fn scaled(n: i64, k: f64) -> i64 { std.f64.round(n.to_f64() * k).to_i64() }
+
+/// Cuts a piece out of the page. What belongs to other pieces, rules and specks are painted over.
+priv fn cut_out(g: Gray, ink: Ink, all: Strips, i: u64, room: (f64, f64)) -> (Gray, i64) {
+    let s = all.list[i]
+    let high = s.y1 - s.y0
+    let side = std.num.max(1, high / 20)
+    let (x0, y0) = (std.num.max(0, s.x0 - side), std.num.max(0, s.y0 - scaled(high, room.0)))
+    let (x1, y1) = (std.num.min(g.w.to_i64(), s.x1 + side), std.num.min(g.h.to_i64(), s.y1 + scaled(high, room.1)))
+    let (l, t, w, h) = (x0.to_u64(), y0.to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64())
+    let out = Vec.with_capacity<u8>(w * h)
+    let count = Vec.filled(256, 0u64)
+    let n: u64 = 0
+    for y in t..t + h {
+        for x in l..l + w {
+            let p = g.px[y * g.w + x]
+            out.push(p)
+            if ink.on[y * g.w + x] == 0 { count[p.to_u64()] += 1; n += 1 }
+        }
+    }
+    let (paper, sum) = (255u64, 0u64)
+    for v in 0..256 { sum += count[v]; if sum * 2 >= n { paper = v; break } }
+    let p = paper.to_u8()
+    for y in 0..h {
+        // Rules, with the soft rim above and below them.
+        for x in 0..w {
+            let at = (t + y) * g.w + l + x
+            if ink.on[at] == 1 { continue }
+            let near = ink.on[at] == 2 || (t + y > 0 && ink.on[at - g.w] == 2) || (t + y + 1 < g.h && ink.on[at + g.w] == 2) || (l + x > 0 && ink.on[at - 1] == 2) || (l + x + 1 < g.w && ink.on[at + 1] == 2)
+            if near { out[y * w + x] = p }
+        }
+        for k in ink.rows[t + y]..ink.rows[t + y + 1] {
+            let r = ink.runs[k]
+            if all.of_blob[r.blob.to_u64()].to_u64() == i || r.x1.to_u64() <= l || r.x0.to_u64() >= l + w { continue }
+            let from = if r.x0.to_u64() > l + 1 { r.x0.to_u64() - 1 - l } else { 0 }
+            let to = std.num.min(w, r.x1.to_u64() + 1 - l)
+            for x in from..to {
+                for d in 0..3 {
+                    if y + d < 1 || y + d > h { continue }
+                    let at = (t + y + d - 1) * g.w + l + x
+                    // Only what is no ink of this piece.
+                    if d == 1 || ink.on[at] != 1 { out[(y + d - 1) * w + x] = p }
+                }
+            }
+        }
+    }
+    (Gray { w, h, px: out }, x0)
+}

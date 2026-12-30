@@ -1,0 +1,350 @@
+/// From the odds of every code at every place to the most likely text.
+///
+/// The network says the same letter several times in a row, or nothing in between. The search keeps
+/// the best few ways to read the line up to each place, some of them bound to the word lists. A way
+/// outside the lists pays 2.25 times as much for every doubt, as in Tesseract.
+namespace ocr
+
+priv const WIDTH: u64 = 5
+priv const DOUBT: f32 = 2.25
+priv const CHANCE: f32 = -0.085
+priv const WORST: f32 = -20.0
+/// Below this, a letter can't be part of a word from the lists.
+priv const WORST_IN_WORD: f32 = -3.5714285714
+priv const NO_LETTER: u32 = 0xFFFFFFFF
+priv const NO_WAY: u32 = 0xFFFFFFFF
+
+/// What may come after a step.
+@derive(Eq, Copy)
+priv enum Next {
+    Anything,
+    /// The odds of the blank were added in, so the same code has to come once more.
+    Same,
+    /// As above, but after the code stood alone: now something else has to come.
+    Other,
+}
+
+/// One step of a way to read the line.
+@derive(Copy)
+priv struct Way {
+    code: u32,
+    /// `NO_LETTER` for the blank.
+    letter: u32,
+    kind: Kind,
+    /// Here a word from the lists may begin.
+    fresh: bool,
+    starts: bool,
+    ends: bool,
+    again: bool,
+    /// How sure this step is: the logarithm of its odds.
+    sure: f32,
+    score: f32,
+    before: u32,
+    /// The places in the word lists: `places[from..to]`.
+    from: u64,
+    to: u64,
+    /// The same for all ways with the same text so far.
+    print: u64,
+}
+
+priv struct Six { list: Vec<Vec<u32>> }
+
+priv struct Search {
+    ways: Vec<Way>,
+    places: Vec<Place>,
+    /// The best ways at the place before and at this one: outside the word lists 0 to 2, inside 3 to 5.
+    old: Six,
+    new: Six,
+    /// The best start of a new word, for each kind of `Next`.
+    fresh: Vec<Option<Way>>,
+    codes: u64,
+    blank: u32,
+    /// 0 for the two likeliest codes and the blank, 1 for the next three, 2 for the rest.
+    class: Vec<u8>,
+    first: u32,
+    second: u32,
+    /// Where words begin in the word lists.
+    begin: u64,
+}
+
+priv fn beam(listed: bool, n: Next) -> u64 { (if listed { 3 } else { 0 }) + match n { .Anything => 0, .Same => 1, .Other => 2 } }
+
+priv fn sure_of(p: f32) -> f32 { if p > 0.000000002061153622 { std.f32.ln(p) } else { WORST } }
+
+/// A word as read: its text from left to right as it stands in the picture.
+pub struct Word {
+    /// Numbers of the letters, from left to right.
+    letters: Vec<u32>,
+    /// How sure the reading is, from 0 to 100. The weakest letter counts.
+    pub sure: f64,
+    /// Where it stands, from the left edge of the line, in points of the picture.
+    pub left: f64,
+    pub right: f64,
+    /// It is in the word lists, or follows a pattern for numbers there.
+    pub known: bool,
+}
+
+priv fn six() -> Six {
+    let l: Vec<Vec<u32>> = []
+    for _ in 0..6 { l.push([]) }
+    Six { list: l }
+}
+
+/// The words of a line. `step` is how many points of the picture one place along the line is wide.
+priv fn read_odds(m: Model, o: Odds, step: f64) -> Vec<Word> {
+    let s = Search {
+        ways: [], places: starts_of(m.books), old: six(), new: six(), fresh: [.None, .None, .None],
+        codes: o.codes, blank: m.blank.to_u32(), class: Vec.filled(o.codes, 2u8), first: 0, second: 0, begin: 0,
+    }
+    s.begin = s.places.len()
+    let row = Vec.filled(o.codes, 0.0f32)
+    for t in 0..o.w {
+        for c in 0..o.codes { row[c] = o.v[t * o.codes + c] }
+        rank_codes(mut s, row)
+        std.mem.swap(mut s.old, mut s.new)
+        for k in 0..6 { s.new.list[k].clear() }
+        for k in 0..3 { s.fresh[k] = .None }
+        if t == 0 {
+            go_on(mut s, m, row, NO_WAY, 0, 0)
+            if s.begin > 0 { go_on(mut s, m, row, NO_WAY, 3, 0) }
+            continue
+        }
+        for class in 0..3 {
+            for k in 0..6 {
+                let i = s.old.list[k].len()
+                while i > 0 { i -= 1; let w = s.old.list[k][i]; go_on(mut s, m, row, w, k, class.to_u8()) }
+            }
+            if s.new.list[0].len() + s.new.list[3].len() > 0 { break }
+        }
+        for k in 0..3 { if s.fresh[k] is .Some(w) { offer(mut s, 3 + k, w) } }
+    }
+    cut_words(s, m, best_way(s), o.w, step)
+}
+
+priv fn rank_codes(mut s: Search, row: [f32]) {
+    let top: [u64; 5] = [0, 0, 0, 0, 0]
+    let n: u64 = 0
+    for c in 0..s.codes {
+        s.class[c] = 2
+        let at = n
+        while at > 0 && row[c] > row[top[at - 1]] { at -= 1 }
+        if at >= WIDTH { continue }
+        if n < WIDTH { n += 1 }
+        let j = n - 1
+        while j > at { top[j] = top[j - 1]; j -= 1 }
+        top[at] = c
+    }
+    for i in 0..n { s.class[top[i]] = if i < 2 { 0 } else { 1 } }
+    s.first = top[0].to_u32()
+    s.second = top[1].to_u32()
+    s.class[s.blank.to_u64()] = 0
+}
+
+/// All ways to go on from `at` with a code of this class.
+priv fn go_on(mut s: Search, m: Model, row: [f32], at: u32, k: u64, class: u8) {
+    let listed = k >= 3
+    let none = at == NO_WAY
+    let blank = row[s.blank.to_u64()]
+    let free = none || k % 3 == 0
+    let last = NO_WAY
+    if !none {
+        let w = s.ways[at.to_u64()]
+        last = w.code
+        let c = last.to_u64()
+        if s.class[c] == class {
+            if k % 3 != 2 { same_again(mut s, w, at, sure_of(row[c]) + CHANCE, listed, .Anything) }
+            if free && class == 0 && last != s.blank { same_again(mut s, w, at, sure_of(row[c] + blank) + CHANCE, listed, .Other) }
+        }
+        if k % 3 == 1 { return }
+    }
+    for c in 0..s.codes {
+        if s.class[c] != class || c.to_u32() == last { continue }
+        let code = c.to_u32()
+        let sure = sure_of(row[c]) + CHANCE
+        if sure < WORST && code != s.blank { continue }
+        let letter = m.of_code[c] ?? NO_LETTER
+        new_letter(mut s, m, code, letter, sure, listed, .Anything, at)
+        if class == 0 && code != s.blank {
+            let p = row[c] + blank
+            if !none && free && last != s.blank && ((last == s.first && code == s.second) || (code == s.first && last == s.second)) { p += row[last.to_u64()] }
+            new_letter(mut s, m, code, letter, sure_of(p) + CHANCE, listed, .Same, at)
+        }
+    }
+}
+
+priv fn score_after(s: Search, at: u32, sure: f32) -> f32 { if at == NO_WAY { sure } else { s.ways[at.to_u64()].score + sure } }
+
+/// The print of the text so far, with one more code.
+@overflow(wrap)
+priv fn print_after(s: Search, at: u32, code: u32) -> u64 {
+    let h = if at == NO_WAY { 0 } else { s.ways[at.to_u64()].print }
+    if code == s.blank { return h }
+    let carry = ((h >> 32) * s.codes) >> 32
+    h * s.codes + carry + code.to_u64()
+}
+
+priv fn same_again(mut s: Search, w: Way, at: u32, sure: f32, listed: bool, n: Next) {
+    if listed && sure <= WORST_IN_WORD { return }
+    let cost = if listed { sure } else { sure * DOUBT }
+    if !listed && cost < WORST && w.code != s.blank { return }
+    offer(mut s, beam(listed, n), Way { code: w.code, letter: w.letter, kind: w.kind, fresh: false, starts: false, ends: false, again: true, sure: cost, score: w.score + cost, before: at, from: 0, to: 0, print: w.print })
+}
+
+priv fn new_letter(mut s: Search, m: Model, code: u32, letter: u32, sure: f32, listed: bool, n: Next, at: u32) {
+    let print = print_after(s, at, code)
+    let way = Way { code, letter, kind: .Free, fresh: false, starts: false, ends: false, again: false, sure: sure * DOUBT, score: score_after(s, at, sure * DOUBT), before: at, from: 0, to: 0, print }
+    if !listed {
+        offer(mut s, beam(false, n), way)
+        // After a space, a word from the lists may begin. The space itself doesn't pay for the doubt.
+        if letter == 0 && s.begin > 0 && sure > WORST_IN_WORD {
+            way.kind = .None
+            begin_word(mut s, way, sure, score_after(s, at, sure), n)
+        }
+        return
+    }
+    if sure <= WORST_IN_WORD { return }
+    way.sure = sure
+    way.score = score_after(s, at, sure)
+    way.kind = .None
+    if letter == NO_LETTER { offer(mut s, beam(true, n), way); return }
+    if !wanted(s, beam(true, n), way.score) && !wanted(s, beam(false, n), way.score) { return }
+    // Back to the last letter: blanks and repeats don't count.
+    let b = at
+    while b != NO_WAY && (s.ways[b.to_u64()].letter == NO_LETTER || s.ways[b.to_u64()].again) { b = s.ways[b.to_u64()].before }
+    let before: Option<Way> = if b == NO_WAY { .None } else { .Some(s.ways[b.to_u64()]) }
+    if letter == 0 {
+        if before is .Some(p) {
+            if p.ends {
+                way.kind = p.kind
+                begin_word(mut s, way, sure, way.score, n)
+                offer(mut s, beam(false, n), way)
+            }
+        }
+        return
+    }
+    let (from, to, first) = (0u64, s.begin, true)
+    if before is .Some(p) {
+        // Words don't touch each other.
+        if (p.fresh && p.letter != 0) || p.to == p.from { return }
+        from = p.from
+        to = p.to
+        first = p.fresh
+    }
+    let start = s.places.len()
+    let c = follow_letter(m.books, m.letters, letter.to_u64(), mut s.places, from, to)
+    if c.kind is .None { s.places.truncate(start); return }
+    way.kind = c.kind
+    way.starts = first
+    way.ends = c.ends
+    way.from = start
+    way.to = s.places.len()
+    offer(mut s, beam(true, n), way)
+}
+
+priv fn begin_word(mut s: Search, w: Way, sure: f32, score: f32, n: Next) {
+    let k = beam(false, n)
+    if s.fresh[k] is .Some(b) { if score <= b.score { return } }
+    let f = w
+    f.fresh = true
+    f.sure = sure
+    f.score = score
+    f.from = 0
+    f.to = s.begin
+    s.fresh[k] = .Some(f)
+}
+
+priv fn wanted(s: Search, k: u64, score: f32) -> bool {
+    if s.new.list[k].len() < WIDTH { return true }
+    for i in s.new.list[k] { if s.ways[i.to_u64()].score < score { return true } }
+    false
+}
+
+/// Keeps a way if it is among the best five of its kind. Of two with the same text, only the better.
+priv fn offer(mut s: Search, k: u64, w: Way) {
+    let n = s.new.list[k].len()
+    let worst: u64 = 0
+    for i in 0..n {
+        let o = s.ways[s.new.list[k][i].to_u64()]
+        if o.score < s.ways[s.new.list[k][worst].to_u64()].score { worst = i }
+    }
+    if n >= WIDTH && w.score <= s.ways[s.new.list[k][worst].to_u64()].score { return }
+    for i in 0..n {
+        let o = s.ways[s.new.list[k][i].to_u64()]
+        if o.code == w.code && o.print == w.print && o.kind == w.kind && o.fresh == w.fresh {
+            if w.score > o.score { s.ways[s.new.list[k][i].to_u64()] = w }
+            return
+        }
+    }
+    s.ways.push(w)
+    let id = (s.ways.len() - 1).to_u32()
+    if n < WIDTH { s.new.list[k].push(id) } else { s.new.list[k][worst] = id }
+}
+
+/// The steps of the best way, from left to right.
+priv fn best_way(s: Search) -> Vec<Way> {
+    let best = NO_WAY
+    for k in [0u64, 2, 3, 5] {
+        for i in s.new.list[k] {
+            if k >= 3 {
+                // Only whole words count.
+                let b = i
+                while b != NO_WAY && (s.ways[b.to_u64()].letter == NO_LETTER || s.ways[b.to_u64()].again) { b = s.ways[b.to_u64()].before }
+                if b == NO_WAY || (!s.ways[b.to_u64()].ends && s.ways[b.to_u64()].letter != 0) { continue }
+            }
+            if best == NO_WAY || s.ways[i.to_u64()].score > s.ways[best.to_u64()].score { best = i }
+        }
+    }
+    let out: Vec<Way> = []
+    while best != NO_WAY { out.push(s.ways[best.to_u64()]); best = s.ways[best.to_u64()].before }
+    let back: Vec<Way> = []
+    let i = out.len()
+    while i > 0 { i -= 1; back.push(out[i]) }
+    back
+}
+
+@derive(Copy)
+priv struct Read { letter: u32, sure: f32, from: u64, to: u64, starts: bool, known: bool }
+
+priv fn cut_words(s: Search, m: Model, way: [Way], width: u64, step: f64) -> Vec<Word> {
+    let all: Vec<Read> = []
+    let t: u64 = 0
+    while t < way.len() {
+        let sure: f32 = 0.0
+        while t < way.len() && way[t].letter == NO_LETTER { sure = std.num.min(sure, way[t].sure); t += 1 }
+        let n = all.len()
+        if t == way.len() { if n > 0 { all[n - 1].sure = std.num.min(all[n - 1].sure, sure) }; break }
+        let w = way[t]
+        let odd_space = w.letter == 0 && w.kind is .None
+        if w.letter == 0 && n > 0 && !odd_space { all[n - 1].sure = std.num.min(all[n - 1].sure, sure); sure = 0.0 }
+        let from = t
+        while true {
+            if way[t].sure < sure || (odd_space && way[t].kind is .None) { sure = way[t].sure }
+            t += 1
+            if t >= way.len() || !way[t].again { break }
+        }
+        all.push(Read { letter: w.letter, sure, from, to: t, starts: w.starts, known: w.kind is .Word || w.kind is .Number })
+    }
+    // The border between two letters is in the middle of what lies between them.
+    let out: Vec<Word> = []
+    let space: f32 = 0.0
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i + 1
+        while j < all.len() && all[j].letter != 0 && !all[j].starts { j += 1 }
+        let next: f32 = if j < all.len() && all[j].letter == 0 { all[j].sure } else { 0.0 }
+        if all[i].letter != 0 || j > i + 1 {
+            let w = Word { letters: [], sure: 0.0, left: 0.0, right: 0.0, known: all[j - 1].known }
+            let sure = std.num.min(space, next)
+            for k in i..j { sure = std.num.min(sure, all[k].sure); if all[k].letter != 0 { w.letters.push(all[k].letter) } }
+            w.sure = std.f64.clamp(100.0 + 35.0 * sure.to_f64(), 0.0, 100.0)
+            let left = if i == 0 { 0 } else { all[i - 1].to + (all[i].from - all[i - 1].to) / 2 }
+            let right = if j >= all.len() { width } else { all[j - 1].to + (all[j].from - all[j - 1].to) / 2 }
+            w.left = std.f64.floor(left.to_f64() * step)
+            w.right = std.f64.ceil(right.to_f64() * step)
+            out.push(w)
+        }
+        space = next
+        i = if j < all.len() && all[j].letter == 0 { j + 1 } else { j }
+    }
+    out
+}

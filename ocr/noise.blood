@@ -1,0 +1,19 @@
+namespace ocr
+
+/// Points outside the picture are filled with noise, not with white: that is what the network
+/// was trained with. The noise is the same for every line, so the same picture always
+/// gives the same text. These numbers are those of `minstd_rand` in C++.
+priv const NOISE_SIZE: u64 = 2147483647
+
+priv fn next_noise(x: u64) -> u64 { x * 48271 % NOISE_SIZE }
+
+/// The next number from -127 to 127.
+priv fn noise(mut state: u64) -> i8 {
+    state = next_noise(state)
+    let v = 127.0 * 2.0 * state.to_f64() / 2147483647.0 - 127.0
+    rounded(v).to_i8()
+}
+
+/// Halves go away from zero.
+@inline priv fn rounded(x: f64) -> i32 { if x >= 0.0 { (x + 0.5).to_i32() } else { -((0.5 - x).to_i32()) } }
+@inline priv fn rounded32(x: f32) -> i32 { if x >= 0.0 { (x + 0.5).to_i32() } else { -((0.5 - x).to_i32()) } }

@@ -1,0 +1,298 @@
+/// Reads the files that Tesseract keeps its trained models in, `eng.traineddata` and the like:
+/// a table of parts, and among them the network, the letters it knows, and the codes for them.
+namespace ocr
+
+pub struct BadModel { pub why: str }
+
+/// A trained model for one language or script.
+pub struct Model {
+    steps: Vec<Step>,
+    /// Height that the network wants a line of text to have.
+    height: u64,
+    /// Start of the noise that stands for "outside the picture".
+    seed: u64,
+    /// The code for "no letter here".
+    blank: u64,
+    letters: Vec<Letter>,
+    /// Which letter a code stands for. Nothing for the blank.
+    of_code: Vec<Option<u32>>,
+    books: Books,
+}
+
+/// One entry of the model's alphabet. Number 0 is the space.
+priv struct Letter { text: str, turn: Turn, digit: bool }
+
+/// How a letter behaves in a line, by the classes of Unicode's rules for mixed directions.
+@derive(Eq, Copy)
+priv enum Turn {
+    /// Latin and the like, from left to right.
+    Left,
+    /// Arabic, Hebrew.
+    Right,
+    /// 0 to 9, in Arabic text too, are written from left to right.
+    Digit,
+    /// Plus and minus, and signs such as % that belong to a number next to them.
+    Sign, Unit,
+    /// Point, comma and colon, between digits a part of the number.
+    Point,
+    Neither,
+}
+
+/// The network as a list: each step takes a grid of numbers and gives the next one.
+priv enum Step {
+    /// Puts the neighbours of every point next to each other.
+    Around { x: u64, y: u64 },
+    /// Keeps the largest of `x` by `y` points.
+    Largest { x: u64, y: u64 },
+    /// Right to left.
+    Flip,
+    /// Rows become columns.
+    Swap,
+    /// A memory that runs along the rows. `last`: only what it holds at the end of a row counts.
+    Memory { ins: u64, outs: u64, last: bool, cell: Weights, enter: Weights, keep: Weights, leave: Weights },
+    Tanh { weights: Weights },
+    /// The end: how likely every code is.
+    Odds { weights: Weights },
+}
+
+/// Whole numbers from -127 to 127, one row per output, and what one unit is worth in that row.
+priv struct Weights { outs: u64, ins: u64, stride: u64, w: Vec<i8>, bias: Vec<i32>, unit: Vec<f32> }
+
+priv const NETWORK: u64 = 17
+priv const SIGNS: u64 = 18
+priv const WORDS: u64 = 19
+priv const NUMBERS: u64 = 20
+priv const LETTERS: u64 = 21
+priv const CODES: u64 = 22
+
+/// Steps through a file and never past its end.
+priv struct Bytes { d: Vec<u8>, at: u64 }
+
+priv fn Bytes.take(mut b: Bytes, n: u64) -> u64 fails { BadModel } {
+    if n > b.d.len() - b.at { fail BadModel { why: "the model ends too early" } }
+    let from = b.at
+    b.at += n
+    from
+}
+priv fn Bytes.byte(mut b: Bytes) -> u64 fails { BadModel } { let i = b.take(1)?; b.d[i].to_u64() }
+priv fn Bytes.int(mut b: Bytes) -> i64 fails { BadModel } { let i = b.take(4)?; std.bytes.load_i32_le(b.d, i).to_i64() }
+priv fn Bytes.real(mut b: Bytes) -> f64 fails { BadModel } { let i = b.take(8)?; std.f64.from_bits(std.bytes.load_u64_le(b.d, i)) }
+/// A size. `most` guards against a broken file that asks for all the memory there is.
+priv fn Bytes.size(mut b: Bytes, most: u64) -> u64 fails { BadModel } {
+    let v = b.int()?
+    if v < 0 || v.to_u64() > most { fail BadModel { why: "a size in the model makes no sense: $v" } }
+    v.to_u64()
+}
+priv fn Bytes.word(mut b: Bytes) -> str fails { BadModel } {
+    let n = b.size(100_000)?
+    let i = b.take(n)?
+    std.text.from_utf8_slice(b.d[i..i + n]) catch { _ => fail BadModel { why: "a name in the model is no text" } }
+}
+
+pub fn load_model(data: [u8]) -> Model fails { BadModel } {
+    if data.len() < 4 { fail BadModel { why: "no model file" } }
+    let count = std.bytes.load_u32_le(data, 0).to_u64()
+    if count < CODES + 1 || count > 64 || data.len() < 4 + 8 * count { fail BadModel { why: "no model file, or one from before Tesseract 4" } }
+    let starts: Vec<u64> = []
+    for i in 0..count {
+        let v = std.bytes.load_i64_le(data, 4 + 8 * i)
+        starts.push(if v < 0 { std.u64.MAX } else { v.to_u64() })
+    }
+    let net = Bytes { d: part(data, starts, NETWORK)?, at: 0 }
+    let steps: Vec<Step> = []
+    let shape = Shape { height: 0 }
+    read_step(mut net, mut steps, mut shape, 0)?
+    if shape.height < 8 || shape.height > 200 { fail BadModel { why: "this kind of network is not supported: line height ${shape.height}" } }
+    net.word()?
+    net.int()?
+    net.int()?
+    let rounds = net.int()?
+    let blank = net.size(100_000)?
+    let letters = read_letters(part(data, starts, LETTERS)?)?
+    let of_code = read_codes(part(data, starts, CODES)?, letters.len(), blank)?
+    let outs = if steps.is_empty() { 0 } else { match steps[steps.len() - 1] { .Odds { weights } => weights.outs, _ => 0 } }
+    if outs != of_code.len() || blank >= outs { fail BadModel { why: "the network and its letters don't fit together" } }
+    fits(steps)?
+    let books = Books { signs: book(data, starts, SIGNS)?, words: book(data, starts, WORDS)?, numbers: book(data, starts, NUMBERS)? }
+    // The first number of the noise is thrown away, as Tesseract does.
+    let seed = ((rounds.to_u64() % NOISE_SIZE) * (0x10000001 % NOISE_SIZE)) % NOISE_SIZE
+    Model { steps, height: shape.height, seed: next_noise(if seed == 0 { 1 } else { seed }), blank, letters, of_code, books }
+}
+
+priv fn part(data: [u8], starts: [u64], which: u64) -> Vec<u8> fails { BadModel } {
+    let from = starts[which]
+    if from == std.u64.MAX { fail BadModel { why: "the model has no part $which: only models for Tesseract 4 and later work" } }
+    let to = data.len()
+    for s in starts { if s != std.u64.MAX && s > from && s < to { to = s } }
+    if from > to { fail BadModel { why: "the table of the model points outside the file" } }
+    data[from..to].to_vec()
+}
+
+priv struct Shape { height: u64 }
+
+priv fn read_step(mut b: Bytes, mut out: Vec<Step>, mut shape: Shape, depth: u64) fails { BadModel } {
+    if depth > 20 { fail BadModel { why: "the network is nested too deep" } }
+    if b.byte()? != 0 { fail BadModel { why: "this kind of network is not supported" } }
+    let kind = b.word()?
+    let training = b.byte()?
+    b.byte()?
+    let rates = b.int()? & 64 != 0
+    let ins = b.size(100_000)?
+    let outs = b.size(100_000)?
+    b.int()?
+    b.word()?
+    // 2 stands for "still in training", with more numbers after every set of weights.
+    if training == 1 { fail BadModel { why: "the model is still in training" } }
+    match kind {
+        "Input" => {
+            b.int()?
+            shape.height = b.size(100_000)?
+            b.int()?
+            let depth_ = b.size(100_000)?
+            b.int()?
+            if depth_ != 1 { fail BadModel { why: "models for colour pictures are not supported" } }
+        },
+        "Series" => {
+            let n = b.size(1000)?
+            for _ in 0..n { read_step(mut b, mut out, mut shape, depth + 1)? }
+            skip_rates(mut b, rates)?
+        },
+        "RTLReversed" | "XYTranspose" => {
+            let swap = kind == "XYTranspose"
+            let n = b.size(1000)?
+            out.push(if swap { .Swap } else { .Flip })
+            for _ in 0..n { read_step(mut b, mut out, mut shape, depth + 1)? }
+            skip_rates(mut b, rates)?
+            out.push(if swap { .Swap } else { .Flip })
+        },
+        "Convolve" => {
+            let x = b.size(10)?
+            let y = b.size(10)?
+            out.push(.Around { x, y })
+        },
+        "Maxpool" => {
+            let x = b.size(20)?
+            let y = b.size(20)?
+            if x == 0 || y == 0 { fail BadModel { why: "a size in the model makes no sense: 0" } }
+            out.push(.Largest { x, y })
+        },
+        "LSTM" | "SummLSTM" => {
+            let width = b.size(100_000)?
+            let cell = read_weights(mut b)?
+            let enter = read_weights(mut b)?
+            let keep = read_weights(mut b)?
+            let leave = read_weights(mut b)?
+            for w in [cell.ins, enter.ins, keep.ins, leave.ins] { if w != width || w != ins + outs { fail BadModel { why: "this kind of memory is not supported" } } }
+            for w in [cell.outs, enter.outs, keep.outs, leave.outs] { if w != outs { fail BadModel { why: "this kind of memory is not supported" } } }
+            out.push(.Memory { ins, outs, last: kind == "SummLSTM", cell, enter, keep, leave })
+        },
+        "Tanh" => { let weights = read_weights(mut b)?; out.push(.Tanh { weights }) },
+        "Softmax" => { let weights = read_weights(mut b)?; out.push(.Odds { weights }) },
+        _ => fail BadModel { why: "this kind of network is not supported: '$kind'" },
+    }
+}
+
+/// How fast each part learned in training. Of no use here.
+priv fn skip_rates(mut b: Bytes, there: bool) fails { BadModel } {
+    if !there { return }
+    let n = b.size(100_000)?
+    let _ = b.take(4 * n)?
+}
+
+priv fn read_weights(mut b: Bytes) -> Weights fails { BadModel } {
+    let mode = b.byte()?
+    if mode & 1 == 0 || mode & 128 == 0 { fail BadModel { why: "only the fast models work, those with whole numbers (tessdata_fast)" } }
+    let outs = b.size(65535)?
+    let wide = b.size(65535)?
+    b.byte()?
+    if wide == 0 || outs == 0 { fail BadModel { why: "a size in the model makes no sense: 0" } }
+    let from = b.take(outs * wide)?
+    let ins = wide - 1
+    // Rows of whole blocks of 16, so that they can be multiplied block by block.
+    let stride = (ins + 15) / 16 * 16
+    let w = Vec.filled(outs * stride, 0i8)
+    let bias: Vec<i32> = []
+    for o in 0..outs {
+        for i in 0..ins { w[o * stride + i] = b.d[from + o * wide + i].to_i8() }
+        bias.push(b.d[from + o * wide + ins].to_i8().to_i32() * 127)
+    }
+    let n = b.size(65535 + 64)?
+    if n < outs { fail BadModel { why: "the model ends too early" } }
+    let unit: Vec<f32> = []
+    for i in 0..n {
+        let v = b.real()?
+        if i < outs { unit.push((v / 127.0).to_f32()) }
+    }
+    Weights { outs, ins, stride, w, bias, unit }
+}
+
+/// Follows the sizes through the network, so that running it can't go wrong later.
+priv fn fits(steps: [Step]) fails { BadModel } {
+    let deep: u64 = 1
+    let k: u64 = 0
+    for s in steps {
+        k += 1
+        let (want, next) = match s {
+            .Around { x, y } => (deep, deep * (2 * x + 1) * (2 * y + 1)),
+            .Largest { .. } | .Flip | .Swap => (deep, deep),
+            .Memory { ins, outs, .. } => (ins, outs),
+            .Tanh { weights } => (weights.ins, weights.outs),
+            .Odds { weights } => (weights.ins, if k == steps.len() { weights.outs } else { 0 }),
+        }
+        if want != deep || next == 0 { fail BadModel { why: "the parts of the network don't fit together" } }
+        deep = next
+    }
+}
+
+/// The alphabet is a text: the number of letters, then one line for each.
+priv fn read_letters(d: [u8]) -> Vec<Letter> fails { BadModel } {
+    let s = std.text.from_utf8_slice(d) catch { _ => fail BadModel { why: "the letters of the model are no text" } }
+    let lines = s.lines()
+    if lines.is_empty() { fail BadModel { why: "the model has no letters" } }
+    let count = std.text.parse_u64(lines[0].trim()) catch { _ => fail BadModel { why: "the model has no letters" } }
+    if count + 1 > lines.len() { fail BadModel { why: "the list of letters ends too early" } }
+    let out: Vec<Letter> = []
+    for i in 0..count {
+        let f = lines[i + 1].split(" ")
+        // letter, kind, sizes, script, other case, direction, mirror image
+        let kind = if f.len() > 1 { hex(f[1]) } else { 0 }
+        let turn = Turn.Neither
+        if f.len() > 6 {
+            turn = match f[5] { "0" => Turn.Left, "1" | "13" => Turn.Right, "2" | "5" => Turn.Digit, "3" => Turn.Sign, "4" => Turn.Unit, "6" => Turn.Point, _ => Turn.Neither }
+        }
+        out.push(Letter {
+            text: if i == 0 { " " } else if f.is_empty() { "" } else { f[0].clone() },
+            turn,
+            digit: kind & 8 != 0,
+        })
+    }
+    out
+}
+
+priv fn hex(s: str) -> u64 {
+    let v: u64 = 0
+    for c in std.bytes.of_str(s) {
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return v }
+        v = (v * 16 + d.to_u64()) & 0xFFFF
+    }
+    v
+}
+
+/// For every letter: a flag, how many codes it has, and the codes.
+priv fn read_codes(move d: Vec<u8>, letters: u64, blank: u64) -> Vec<Option<u32>> fails { BadModel } {
+    let b = Bytes { d, at: 0 }
+    let n = b.size(1_000_000)?
+    if n != letters { fail BadModel { why: "the letters and their codes don't fit together" } }
+    let pairs: Vec<(u64, u32)> = []
+    let top: u64 = 0
+    for i in 0..n {
+        b.byte()?
+        if b.int()? != 1 { fail BadModel { why: "scripts whose letters take several codes, such as Chinese, are not supported" } }
+        let c = b.size(1_000_000)?
+        if c > top { top = c }
+        pairs.push((c, i.to_u32()))
+    }
+    let out: Vec<Option<u32>> = Vec.filled(top + 1, .None)
+    for (c, i) in pairs { if c != blank { out[c] = .Some(i) } }
+    out
+}

@@ -1,0 +1,228 @@
+/// Reads a whole page.
+namespace ocr
+
+/// The models to read with. The first one is taken where both do equally well.
+pub struct Reader {
+    models: Vec<Model>,
+    /// Does the model know letters that are read from the right?
+    right: Vec<bool>,
+    curves: Curves,
+    pub tune: Vec<f64>,
+}
+
+pub fn Reader.new(move models: Vec<Model>) -> Reader {
+    let right: Vec<bool> = []
+    for m in models { let any = false; for l in m.letters { any = any || l.turn is .Right }; right.push(any) }
+    Reader { models, right, curves: curves(), tune: [85.0, 0.2, 0.2, 0.2, 1.0, 3.0, 0.04, 0.04] }
+}
+
+/// A word with its place on the page, in points from the top left corner.
+pub struct Token {
+    pub text: str,
+    /// How sure the reading is, from 0 to 100.
+    pub sure: f64,
+    /// It is in the word list of the language, or follows one of its patterns for numbers.
+    pub known: bool,
+    pub x0: f64,
+    pub x1: f64,
+}
+
+/// A line of text in a column, or what stands in a cell of a table. The words are in reading order.
+pub struct Piece {
+    pub words: Vec<Token>,
+    pub x0: f64,
+    pub x1: f64,
+    /// Where the letters stand.
+    pub base: f64,
+    /// From the tops of the tall letters to the feet of the low ones.
+    pub size: f64,
+    /// It is read from the right.
+    pub right: bool,
+}
+
+pub struct Page {
+    pub pieces: Vec<Piece>,
+    pub w: f64,
+    pub h: f64,
+    /// By how many degrees the page was askew. The places are those on the page put straight.
+    pub slant: f64,
+    /// How many quarter turns to the right it took to have the letters upright.
+    pub quarters: u64,
+}
+
+/// Below this, a page seems to lie on its side or upside down, and the other ways are tried.
+priv const LYING: f64 = 55.0
+priv const SAMPLE: u64 = 6
+
+priv struct Sheet { g: Gray, ink: Ink, strips: Strips, pictures: Vec<Zone>, slant: f64 }
+
+priv fn lay_flat(move g: Gray, tune: [f64]) -> Sheet {
+    let page = g
+    let ink = collect(page.w, page.h, find_ink(page))
+    let slant = slant_of(ink)
+    let fresh = true
+    if std.f64.abs(slant) >= 0.08 { page = turn_back(page, slant); fresh = false } else { slant = 0.0 }
+    if turn_dark_areas(mut page, ink.size) { fresh = false }
+    if !fresh { ink = collect(page.w, page.h, find_ink(page)) }
+    let clean = ink_without_rules(ink)
+    let strips = find_strips(clean, tune)
+    let pictures = find_pictures(page, clean.size)
+    Sheet { g: page, ink: clean, strips, pictures, slant }
+}
+
+pub fn read_page(r: Reader, move g: Gray) -> Page {
+    if g.w < 8 || g.h < 8 || r.models.is_empty() { return Page { pieces: [], w: g.w.to_f64(), h: g.h.to_f64(), slant: 0.0, quarters: 0 } }
+    let page = lay_flat(g, r.tune)
+    let (first, sure) = which_model(r, page)
+    let quarters: u64 = 0
+    if sure < LYING {
+        let turned = Gray { w: page.g.w, h: page.g.h, px: page.g.px.clone() }
+        for q in 1..4 {
+            turned = quarter(turned)
+            let other = lay_flat(Gray { w: turned.w, h: turned.h, px: turned.px.clone() }, r.tune)
+            let (m, s) = which_model(r, other)
+            if s > sure + 10.0 { page = other; first = m; sure = s; quarters = q }
+        }
+    }
+    let pieces: Vec<Piece> = []
+    for i in 0..page.strips.list.len() { if read_strip(r, page, i, first) is .Some(p) { pieces.push(p) } }
+    Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters }
+}
+
+/// Not a speck, a shadow at the edge of the sheet or a part of a picture that only looks like letters.
+priv fn plausible(p: Sheet, s: Strip, words: [Token]) -> bool {
+    let (sum, n) = (0.0f64, 0u64)
+    for w in words { let l = letters_long(w.text); sum += w.sure * l.to_f64(); n += l }
+    let sure = sum / std.num.max(1, n).to_f64()
+    if sure < LEAST { return false }
+    let (w, h, near) = (p.ink.w.to_i64(), p.ink.h.to_i64(), p.ink.size / 2)
+    if n <= 3 && w > 20 * p.ink.size && (s.x1 <= near + 6 || s.x0 >= w - near - 6 || s.y1 <= near + 6 || s.y0 >= h - near - 6) { return false }
+    for z in p.pictures { if s.x0 >= z.x0 && s.x1 <= z.x1 && s.y0 >= z.y0 && s.y1 <= z.y1 { return sure >= 85.0 && n > 3 } }
+    true
+}
+
+/// Pieces less sure than this are no text.
+priv const LEAST: f64 = 50.0
+
+/// Reads the longest pieces with every model, and says which one did best and how well.
+priv fn which_model(r: Reader, p: Sheet) -> (u64, f64) {
+    let ids: Vec<u64> = []
+    for i in 0..p.strips.list.len() { ids.push(i) }
+    ids.sort_by { (a: u64, b: u64) -> Ordering => (p.strips.list[b].x1 - p.strips.list[b].x0).cmp(p.strips.list[a].x1 - p.strips.list[a].x0) }
+    let (best, top) = (0u64, -1.0f64)
+    for m in 0..r.models.len() {
+        let (sum, n) = (0.0f64, 0.0f64)
+        for k in 0..std.num.min(SAMPLE, ids.len()) {
+            let (g, _) = cut_out(p.g, p.ink, p.strips, ids[k], room_for(r, m))
+            let words = read_line(r.models[m], r.curves, g)
+            let l = letters_of(words)
+            sum += mean_sure(words) * l
+            n += l
+        }
+        let mean = if n == 0.0 { 0.0 } else { sum / n }
+        if mean > top { top = mean; best = m }
+    }
+    (best, top)
+}
+
+priv fn letters_of(w: [Word]) -> f64 { let n: u64 = 0; for x in w { n += x.letters.len() }; n.to_f64() }
+
+priv fn mean_sure(w: [Word]) -> f64 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for x in w { let l = x.letters.len().to_f64(); sum += x.sure * l; n += l }
+    if n == 0.0 { 0.0 } else { sum / n }
+}
+
+/// `doubt`: worth a second look with another model. `plain`: no Arabic letters, but read with the Arabic model.
+priv struct Part { word: Word, model: u64, doubt: bool, plain: bool }
+
+/// Weak words, and what has no Arabic letters but was read with the Arabic model: it often drops digits.
+priv fn part_of(r: Reader, w: Word, model: u64) -> Part {
+    let plain = r.right[model] && !has_right(r.models[model], w)
+    Part { word: w.clone(), model, doubt: w.sure < r.tune[0] || plain, plain }
+}
+
+priv fn has_right(m: Model, w: Word) -> bool { for l in w.letters { if m.letters[l.to_u64()].turn is .Right { return true } }; false }
+
+/// How much paper to leave above and below, as a share of the height. Below Arabic letters it is more.
+priv fn room_for(r: Reader, model: u64) -> (f64, f64) { if r.right[model] { (0.1, 0.2) } else { (0.1, 0.1) } }
+
+/// Reads a piece with one model. The places are those on the page.
+priv fn read_with(r: Reader, p: Sheet, i: u64, model: u64, room: (f64, f64)) -> Vec<Part> {
+    let (g, left) = cut_out(p.g, p.ink, p.strips, i, room)
+    let out: Vec<Part> = []
+    for w in read_line(r.models[model], r.curves, g) {
+        let x = part_of(r, w, model)
+        x.word.left += left.to_f64()
+        x.word.right += left.to_f64()
+        out.push(x)
+    }
+    out
+}
+
+priv fn in_doubt(parts: [Part]) -> bool { for t in parts { if t.doubt { return true } }; parts.is_empty() }
+
+/// The model that most words in doubt were read with.
+priv fn most_used(r: Reader, parts: [Part], first: u64) -> u64 {
+    let count = Vec.filled(r.models.len(), 0u64)
+    for t in parts { if t.doubt { count[t.model] += 1 } }
+    let best = first
+    for m in 0..count.len() { if count[m] > count[best] { best = m } }
+    best
+}
+
+priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64) -> Option<Piece> {
+    let s = p.strips.list[i]
+    let parts = read_with(r, p, i, first, room_for(r, first))
+    if in_doubt(parts) { for m in 0..r.models.len() { if m != first { parts = better_of(parts, read_with(r, p, i, m, room_for(r, m))) } } }
+    // A little more or less paper around the letters often makes the difference.
+    if in_doubt(parts) {
+        let m = most_used(r, parts, first)
+        if r.tune[5] >= 2.0 { parts = better_of(parts, read_with(r, p, i, m, (r.tune[1], r.tune[2]))) }
+        if r.tune[5] >= 3.0 && in_doubt(parts) { parts = better_of(parts, read_with(r, p, i, m, (r.tune[6], r.tune[7]))) }
+    }
+    if parts.is_empty() { return .None }
+    let right = votes_right(r, parts)
+    let out: Vec<Token> = []
+    for (k, back) in order_of(r, parts, right) {
+        let t = parts[k]
+        let text = text_of(r.models[t.model], t.word, back)
+        if text.trim().is_empty() { continue }
+        out.push(Token { text, sure: t.word.sure, known: t.word.known, x0: t.word.left, x1: t.word.right })
+    }
+    if out.is_empty() || !plausible(p, s, out) { return .None }
+    .Some(Piece { words: out, x0: s.x0.to_f64(), x1: s.x1.to_f64(), base: s.base.to_f64(), size: (s.y1 - s.y0).to_f64(), right })
+}
+
+/// Where a run of words is in doubt, takes what another model reads there if that is surer.
+priv fn better_of(move old: Vec<Part>, new: [Part]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    if old.is_empty() { for t in new { out.push(t.clone()) } }
+    while i < old.len() {
+        if !old[i].doubt { out.push(old[i].clone()); i += 1; continue }
+        let j = i
+        while j < old.len() && old[j].doubt { j += 1 }
+        let (lo, hi) = (if i == 0 { -1.0 } else { old[i - 1].word.right - 1.0 }, if j == old.len() { 1.0e9 } else { old[j].word.left + 1.0 })
+        let here: Vec<Word> = []
+        let there: Vec<Word> = []
+        let plain = true
+        for k in i..j { here.push(old[k].word.clone()); plain = plain && old[k].plain }
+        for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { there.push(t.word.clone()) } }
+        // The Arabic model is often sure of numbers that it reads wrongly.
+        let ahead = if plain { 30.0 } else { 0.0 }
+        if mean_sure(there) + ahead > mean_sure(here) { for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { out.push(t.clone()) } } }
+        else { for k in i..j { out.push(old[k].clone()) } }
+        i = j
+    }
+    out
+}
+
+priv fn sides_of(r: Reader, parts: [Part]) -> Vec<Side> {
+    let out: Vec<Side> = []
+    for t in parts { out.push(side_of(r.models[t.model], t.word)) }
+    out
+}
+priv fn votes_right(r: Reader, parts: [Part]) -> bool { from_right(sides_of(r, parts)) }
+priv fn order_of(r: Reader, parts: [Part], right: bool) -> Vec<(u64, bool)> { in_order(sides_of(r, parts), right) }
+priv fn letters_long(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
