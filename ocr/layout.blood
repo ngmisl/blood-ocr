@@ -259,6 +259,8 @@ priv fn beside(all: [Bit], r: Row, g: Gutter, to_left: bool) -> (f64, u64, f64) 
 priv fn weigh(all: [Bit], rows: [Row], g: Gutter) -> Gutter {
     let (both, left_only, right_only, left, right, left_rows, right_rows) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let (left_ink, right_ink, left_edge, right_edge) = (0.0f64, 0.0f64, g.lo, g.hi)
+    // Lines of two columns that are not level take turns. Blocks one below the other don't.
+    let (turns, last) = (0u64, 0i64)
     // The same for all that stands on either side, up to the edge of the page.
     let (ls, rs) = (Flank { ink: 0.0, letters: 0, rows: 0, edge: g.lo }, Flank { ink: 0.0, letters: 0, rows: 0, edge: g.hi })
     for r in g.top..g.end {
@@ -273,6 +275,9 @@ priv fn weigh(all: [Bit], rows: [Row], g: Gutter) -> Gutter {
         if l > 0 { ls.rows += 1 }
         if k > 0 { rs.rows += 1 }
         if l > 0 && k > 0 { both += 1 } else if l > 0 { left_only += 1 } else { right_only += 1 }
+        let now = if l > 0 && k > 0 { 0i64 } else if l > 0 { 1 } else { 2 }
+        if now + last == 3 && now != 0 && last != 0 { turns += 1 }
+        last = now
         let (ink, letters, edge) = beside(all, rows[r], g, true)
         if letters > 0 { left_ink += ink; left += letters; left_rows += 1; left_edge = std.f64.min(left_edge, edge) }
         let (ink_right, more, end) = beside(all, rows[r], g, false)
@@ -282,7 +287,7 @@ priv fn weigh(all: [Bit], rows: [Row], g: Gutter) -> Gutter {
     if ls.rows < 3 || rs.rows < 3 { return none }
     let near = Gutter { weight: std.num.min<u64>(ls.letters, rs.letters) + 1, ..g }
     if filled(ls, g.lo - ls.edge) && filled(rs, rs.edge - g.hi) { return near }
-    if left_only >= 3 && right_only >= 3 && left_only + right_only > both { return near }
+    if left_only >= 3 && right_only >= 3 && left_only + right_only > both && turns * 2 >= std.num.min<u64>(left_only, right_only) { return near }
     if left_rows < 3 || right_rows < 3 { return none }
     let (l, k) = (Flank { ink: left_ink, letters: left, rows: left_rows, edge: left_edge }, Flank { ink: right_ink, letters: right, rows: right_rows, edge: right_edge })
     if filled(l, g.lo - left_edge) && filled(k, right_edge - g.hi) { near } else { none }
