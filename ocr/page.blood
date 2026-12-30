@@ -213,7 +213,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         // Only now is it known that a dot can be a zero, and that a number may go on behind it.
         let old = std.mem.replace(mut page.strips, find_strips(page.ink, page.g, page.look, true))
         let (kept, fresh): (Vec<Option<u64>>, Vec<u64>) = ([], [])
-        for i in 0..page.strips.list.len() { kept.push(same_strip(old.list, page.strips.list[i])); if kept[i] is .None { fresh.push(i) } }
+        for i in 0..page.strips.list.len() { kept.push(same_strip(old.list, page.strips.list[i], page.ink.size)); if kept[i] is .None { fresh.push(i) } }
         let new = std.tasks.par_map_dynamic(fresh, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
         let (all, at): (Vec<Reading>, u64) = ([], 0)
         for k in kept { match k { .Some(j) => { all.push(read[j].clone()) }, .None => { all.push(new[at].clone()); at += 1 } } }
@@ -247,7 +247,9 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters, rules }
 }
 
-priv fn same_strip(list: [Strip], s: Strip) -> Option<u64> { list.find_index({ o => o.x0 == s.x0 && o.x1 == s.x1 && o.y0 == s.y0 && o.y1 == s.y1 && o.letters == s.letters }) }
+/// The line as it was before the zeros were known. A few of them at its ends are no reason to read all of it again:
+/// the digit reader sees to them.
+priv fn same_strip(list: [Strip], s: Strip, size: i64) -> Option<u64> { list.find_index({ o => o.letters == s.letters && o.y0 == s.y0 && o.y1 == s.y1 && o.x0 >= s.x0 && o.x0 - s.x0 <= 2 * size && o.x1 <= s.x1 && s.x1 - o.x1 <= 2 * size }) }
 
 /// Hardly any of the pieces is text, and that little is in doubt: noise, a pattern or a drawing.
 priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
@@ -764,6 +766,8 @@ priv fn with_numbers(r: Reader, p: Sheet, i: u64, old: Reading, seen: [Seen], le
         let g = if arabic { x.arabic.clone() } else { x.western.clone() }
         // Which kind it is may be in doubt as well.
         let sure = g.sure / (1.0 + std.f64.exp(-std.f64.abs(own)))
+        // Of the numbers that seem to be right by 60 in 100, more than 90 are: the reader is too modest.
+        if arabic { sure = std.f64.pow(sure, MODEST) }
         parts = put_in(r, parts, x, g, arabic, sure)
     }
     for b in boxes {
@@ -775,6 +779,9 @@ priv fn with_numbers(r: Reader, p: Sheet, i: u64, old: Reading, seen: [Seen], le
     let s = p.strips.list[i]
     piece_of(r, p, i, parts, like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0))
 }
+
+/// Makes 70, below which a number gets its mark, of 60.
+priv const MODEST: f64 = 0.7
 
 priv fn put_in(r: Reader, move parts: Vec<Part>, x: Seen, g: Guess, arabic: bool, sure: f64) -> Vec<Part> {
     let (out, here): (Vec<Part>, Vec<Part>) = ([], [])

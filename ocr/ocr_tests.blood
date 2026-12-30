@@ -192,11 +192,18 @@ test "a number is written in the order in which it is read" {
     assert number_text(says_of("+٩٧١"), true) == "+٩٧١" && number_text([BOX], true) == "□"
 }
 
-fn span(s: str, at: u64) -> Span { Span { from: at, to: at + 10, first: at + 1, last: at + 9, letters: false, says: says_of(s) } }
+fn span(s: str, at: u64) -> Span { Span { from: at, to: at + 10, first: at + 1, last: at + 9, letters: false, says: says_of(s), at: [] } }
+fn steps(s: str, move at: Vec<u64>) -> Span { Span { from: at[0], to: at[at.len() - 1] + 2, first: at[0], last: at[at.len() - 1], letters: false, says: says_of(s), at } }
 
 test "a number that a printer has torn at the point is one again" {
     assert torn(span("١٢.", 0), span("٥٠", 20)) && torn(span("١٢", 0), span(".٥٠", 20)) && torn(span("7", 0), span(":30", 20))
     assert !torn(span("١٢", 0), span("٥٠", 20)) && !torn(span("١٢.", 0), span("٥٠", 60)) && !torn(span("7:", 0), span("3", 20))
+}
+
+test "digits of a receipt printer stand in step" {
+    assert in_step(steps("٢", [10]), steps("١٢", [16, 22])) && in_step(steps("٨١", [10, 16]), steps("٤٠", [23, 29]))
+    // A blank between two numbers, also a narrow one, and two single digits of which nobody knows.
+    assert !in_step(steps("٨١", [10, 16]), steps("٤٠", [28, 34])) && !in_step(steps("٨١", [10, 15]), steps("٤٠", [23, 28])) && !in_step(steps("٨", [10]), steps("٤", [16]))
 }
 
 test "the digit reader is there, and an empty line has no number" {

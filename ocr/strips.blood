@@ -230,10 +230,46 @@ priv fn bridge(mut up: Vec<u32>, ink: Ink, letters: [u32]) -> Vec<u32> {
             if p != q { up[q.to_u64()] = p }
         }
     }
+    // A receipt printer gives a point as much room as a digit: `٢١٢.٨٥` has a wide blank in it.
+    for i in 0..all.len() {
+        if !all[i].2 { continue }
+        let d = ink.blobs[all[i].1.to_u64()]
+        let (left, right): (Option<u32>, Option<u32>) = (.None, .None)
+        let j = i
+        while j > 0 {
+            j -= 1
+            let b = ink.blobs[all[j].1.to_u64()]
+            if d.x0 - b.x0 > 4 * size { break }
+            if b.x1 > d.x0 || !on_one_foot(b, d, size) { continue }
+            if !all[j].2 && (d.x0 - b.x1) * 10 <= 9 * size { left = .Some(all[j].1) }
+            break
+        }
+        j = i + 1
+        while j < all.len() {
+            let b = ink.blobs[all[j].1.to_u64()]
+            if b.x0 - d.x1 > size { break }
+            j += 1
+            if b.x0 < d.x1 || !on_one_foot(b, d, size) { continue }
+            if !all[j - 1].2 && (b.x0 - d.x1) * 10 <= 9 * size { right = .Some(all[j - 1].1) }
+            break
+        }
+        if left is .Some(k) { if right is .Some(l) {
+            let (a, b) = (ink.blobs[k.to_u64()], ink.blobs[l.to_u64()])
+            let (low, tall) = (std.num.min(high(a), high(b)), std.num.max(high(a), high(b)))
+            if low * 10 < 6 * size || tall > 2 * size || tall * 10 > 14 * low || !on_one_foot(a, b, size) || rule_between(ink, a.x1, b.x0, (d.y0 + d.y1) / 2) { continue }
+            for q in [l, all[i].1] {
+                let (p, o) = (top_of(mut up, k), top_of(mut up, q))
+                if p != o { up[o.to_u64()] = p }
+            }
+        } }
+    }
     let dots: Vec<u32> = []
     for a in all { if a.2 { dots.push(a.1) } }
     dots
 }
+
+/// Do both end at about the same height? A comma goes a little lower.
+priv fn on_one_foot(a: Blob, b: Blob, size: i64) -> bool { let d = a.y1 - b.y1; std.num.max(d, -d) * 3 <= size }
 
 /// Is the dot half way up the letter beside it, or level with the other dot?
 priv fn half_way(a: Blob, dot_a: bool, b: Blob, dot_b: bool, size: i64) -> bool {

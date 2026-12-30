@@ -126,11 +126,15 @@ priv struct Seen { lo: f64, hi: f64, left: f64, right: f64, arabic: Guess, weste
     lead: f64 }
 
 /// What the network says to a line, and which words in it may be numbers.
-priv struct Glance { odds: Vec<f32>, apart: Vec<f32>, spans: Vec<Span>, digits: bool,
+priv struct Glance { odds: Vec<f32>, apart: Vec<f32>, spans: Vec<Span>,
+    /// The first and the last column that may have a digit.
+    digits: (u64, u64),
+    /// Where in the line the picture begins.
+    start: f64,
     /// How many points of the line a point of the network's picture is wide.
     scale: f64 }
 
-priv fn glance(m: Digits, line: Gray, narrower: f64) -> Glance {
+priv fn glance(m: Digits, line: Gray, start: u64, narrower: f64) -> Glance {
     let small = scale_to(line, DIGIT_HEIGHT)
     if narrower < 1.0 { small = narrow(small, narrower) }
     // The network needs some paper after the last digit to be sure of it.
@@ -138,48 +142,58 @@ priv fn glance(m: Digits, line: Gray, narrower: f64) -> Glance {
     let n = odds.len() / SAYS
     // The two commas look alike: first find out that there is one, then which.
     let apart = odds.clone()
-    let digits = false
+    let digits = (n, 0u64)
     for t in 0..n {
         odds[t * SAYS + COMMA] += odds[t * SAYS + DECIMAL]
         odds[t * SAYS + DECIMAL] = 0.0
-        for c in ARABIC_0..SIGN_0 { digits = digits || odds[t * SAYS + c] > 0.1 }
-        for c in WESTERN_0..DECIMAL { digits = digits || odds[t * SAYS + c] > 0.1 }
+        for c in ARABIC_0..DECIMAL { if is_digit_say(c) && odds[t * SAYS + c] > 0.1 { digits = (std.num.min(digits.0, t), t) } }
     }
     let spans: Vec<Span> = []
     let t: u64 = 0
     while t < n {
-        let x = Span { from: t, to: t, first: n, last: 0, letters: false, says: [] }
+        let x = Span { from: t, to: t, first: n, last: 0, letters: false, says: [], at: [] }
         let before: u64 = 0
         while x.to < n {
             let c = best_say(odds, x.to, 0, SAYS)
             if c == BETWEEN { break }
-            if c != 0 { x.first = std.num.min(x.first, x.to); x.last = x.to; x.letters = x.letters || c == ELSE; if c != before { x.says.push(c) } }
+            if c != 0 { x.first = std.num.min(x.first, x.to); x.last = x.to; x.letters = x.letters || c == ELSE; if c != before { x.says.push(c); x.at.push(x.to) } }
             before = c
             x.to += 1
         }
         t = x.to + 1
         if x.says.is_empty() { continue }
         let k = spans.len()
-        if k > 0 && torn(spans[k - 1], x) {
-            // What was taken for a blank is only the room around a point.
-            for u in spans[k - 1].to..x.from { apart[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS + BETWEEN] = 0.0; apart[u * SAYS + BETWEEN] = 0.0 }
+        if k > 0 && (torn(spans[k - 1], x) || in_step(spans[k - 1], x)) {
+            // What was taken for a blank is only the room around a sign.
+            for u in spans[k - 1].last..x.first { apart[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS] += odds[u * SAYS + BETWEEN]; odds[u * SAYS + BETWEEN] = 0.0; apart[u * SAYS + BETWEEN] = 0.0 }
             spans[k - 1].to = x.to
             spans[k - 1].last = x.last
             for c in x.says { spans[k - 1].says.push(c) }
+            for c in x.at { spans[k - 1].at.push(c) }
         } else { spans.push(x) }
     }
     let numbers: Vec<Span> = []
     for x in spans { if !x.letters && x.says.any({ c => is_digit_say(c) }) { numbers.push(x.clone()) } }
-    Glance { odds, apart, spans: numbers, digits, scale: line.h.to_f64() / (DIGIT_HEIGHT.to_f64() * narrower) }
+    Glance { odds, apart, spans: numbers, digits, start: start.to_f64(), scale: line.h.to_f64() / (DIGIT_HEIGHT.to_f64() * narrower) }
 }
 
 /// The words in a line that have digits and no letters. A line with digits is looked at twice, the second time
 /// a little narrower: what is read by luck is read differently then, and what comes out both times can be trusted.
 priv fn numbers_in(m: Digits, line: Gray) -> Vec<Seen> {
     if line.w < 4 || line.h < 6 || line.w * DIGIT_HEIGHT < 6 * line.h { return [] }
-    let looks: Vec<Glance> = [glance(m, line, 1.0)]
-    if !looks[0].digits { return [] }
-    looks.push(glance(m, line, NARROWER))
+    let looks: Vec<Glance> = [glance(m, line, 0, 1.0)]
+    let (first, last) = looks[0].digits
+    if first > last { return [] }
+    // Only where the digits are, and as much around them as the network takes into account.
+    let (left, right) = (place(looks[0], first) - line.h.to_f64() / 2.0, place(looks[0], last + 1) + line.h.to_f64() / 2.0)
+    let x0 = std.f64.max(0.0, left - line.h.to_f64()).to_u64()
+    let x1 = std.num.min(line.w, std.f64.max(0.0, right + line.h.to_f64()).to_u64())
+    let again = glance(m, columns_of(line, x0, x1), x0, NARROWER)
+    // At the cut there can be half a letter that looks like a digit.
+    let whole: Vec<Span> = []
+    for x in again.spans { if place(again, x.first) >= left && place(again, x.last) <= right { whole.push(x.clone()) } }
+    again.spans = whole
+    looks.push(again)
     let out: Vec<Seen> = []
     let at = (0u64, 0u64)
     loop {
@@ -283,6 +297,12 @@ priv fn fit_of(odds: [f32], x: Span, arabic: bool) -> f64 {
 
 priv fn kind_range(arabic: bool) -> (u64, u64) { if arabic { (ARABIC_0, SIGN_0) } else { (WESTERN_0, DECIMAL) } }
 
+priv fn columns_of(g: Gray, x0: u64, x1: u64) -> Gray {
+    let px = Vec.with_capacity<u8>((x1 - x0) * g.h)
+    for y in 0..g.h { for x in x0..x1 { px.push(g.px[y * g.w + x]) } }
+    Gray { w: x1 - x0, h: g.h, px }
+}
+
 /// The same line, narrower: every new column is the mean of what it covers.
 priv fn narrow(g: Gray, by: f64) -> Gray {
     let w = std.num.max(1, std.f64.round(g.w.to_f64() * by).to_u64())
@@ -316,10 +336,12 @@ priv fn with_paper(g: Gray, room: u64) -> Gray {
 }
 
 /// From a column of the network to a place in the line.
-priv fn place(g: Glance, column: u64) -> f64 { (2.0 * column.to_f64() - PAPER.to_f64()) * g.scale }
+priv fn place(g: Glance, column: u64) -> f64 { (2.0 * column.to_f64() - PAPER.to_f64()) * g.scale + g.start }
 
 /// Columns without a blank between them, and what seems to stand there.
-priv struct Span { from: u64, to: u64, first: u64, last: u64, letters: bool, says: Vec<u64> }
+priv struct Span { from: u64, to: u64, first: u64, last: u64, letters: bool, says: Vec<u64>,
+    /// In which column each of them begins.
+    at: Vec<u64> }
 
 /// `١٢. ٥٠` and `7 :30` are one number each: a receipt printer gives every sign the same room, so there is a lot around a point.
 priv fn torn(a: Span, b: Span) -> bool {
@@ -330,6 +352,25 @@ priv fn torn(a: Span, b: Span) -> bool {
     let digits: u64 = 0
     while after + digits < b.says.len() && is_digit_say(b.says[after + digits]) { digits += 1 }
     match sign { 13 => digits == 2, 14 => digits > 0, _ => digits == 2 || digits == 3 }
+}
+
+/// In a typeface that gives every sign the same room, a narrow digit has a gap beside it like the one between two words.
+/// But it isn't further from the next digit than the others are.
+priv fn in_step(a: Span, b: Span) -> bool {
+    if a.letters || b.letters || !is_digit_say(b.says[0]) || !is_digit_say(a.says[a.says.len() - 1]) { return false }
+    let (sum, n) = (0u64, 0u64)
+    let (least, most) = (1000u64, 0u64)
+    for at in [a.at.clone(), b.at.clone()] { for i in 1..at.len() {
+        let d = at[i] - at[i - 1]
+        sum += d
+        n += 1
+        least = std.num.min(least, d)
+        most = std.num.max(most, d)
+    } }
+    if n == 0 || most > least + 3 { return false }
+    let step = b.at[0] - a.at[a.at.len() - 1]
+    // Columns are two points wide, and a digit begins in one or the next. A blank is worth two at least.
+    step.to_f64() <= sum.to_f64() / n.to_f64() * 1.12 + 0.6
 }
 
 priv fn best_say(odds: [f32], t: u64, from: u64, to: u64) -> u64 {
@@ -362,10 +403,12 @@ priv fn best_number(odds: [f32], from: u64, to: u64, arabic: bool) -> Vec<u64> {
             let stay = if last == 0 { 0.0 } else { w.sign * odds[t * SAYS + last].to_f64() }
             add_way(mut new, w.says, (w.blank + w.sign) * odds[t * SAYS].to_f64(), stay)
             for c in can {
+                // The same sign twice needs a blank between.
+                let p = (if c == last { w.blank } else { w.blank + w.sign }) * odds[t * SAYS + c].to_f64()
+                if p < HOPELESS { continue }
                 let more = w.says.clone()
                 more.push(c)
-                // The same sign twice needs a blank between.
-                add_way(mut new, more, 0.0, (if c == last { w.blank } else { w.blank + w.sign }) * odds[t * SAYS + c].to_f64())
+                add_way(mut new, more, 0.0, p)
             }
         }
         new.sort_by { (a: Road, b: Road) -> Ordering => if a.blank + a.sign > b.blank + b.sign { .Less } else if a.blank + a.sign < b.blank + b.sign { .Greater } else { .Equal } }
@@ -378,7 +421,9 @@ priv fn best_number(odds: [f32], from: u64, to: u64, arabic: bool) -> Vec<u64> {
     ways[0].says.clone()
 }
 
-priv const MOST_WAYS: u64 = 12
+priv const MOST_WAYS: u64 = 8
+/// The best way so far has 1.
+priv const HOPELESS: f64 = 0.0005
 
 priv fn add_way(mut ways: Vec<Road>, says: [u64], blank: f64, sign: f64) {
     for k in 0..ways.len() { if same_says(ways[k].says, says) { ways[k].blank += blank; ways[k].sign += sign; return } }
