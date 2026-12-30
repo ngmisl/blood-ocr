@@ -113,10 +113,33 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     let pieces: Vec<Piece> = []
     let ids: Vec<u64> = []
     for i in 0..page.strips.list.len() { ids.push(i) }
-    for p in std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first) }) { if p is .Some(x) { pieces.push(x.clone()) } }
+    let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, !r.right[first]) })
+    // Only a page that surely has some Arabic may have a little of it anywhere.
+    if !r.right[first] && has_arabic(found) {
+        let again: Vec<u64> = []
+        for i in 0..found.len() { if weak_piece(found[i]) { again.push(i) } }
+        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first, false) })
+        for k in 0..again.len() { found[again[k]] = new[k].clone() }
+    }
+    for p in found { if p is .Some(x) { pieces.push(x.clone()) } }
     let rules: Vec<Rule> = []
     for z in page.ink.rules { rules.push(Rule { x0: z.x0.to_f64(), x1: z.x1.to_f64(), y: (z.y0 + z.y1).to_f64() / 2.0 }) }
     Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters, rules }
+}
+
+/// At least two sure words of three Arabic letters or more.
+priv fn has_arabic(found: [Option<Piece>]) -> bool {
+    let n: u64 = 0
+    for f in found { if f is .Some(p) { for t in p.words {
+        let l: u64 = 0
+        for c in t.text.chars() { if c >= 0x621 && c <= 0x64a { l += 1 } }
+        if l >= 3 && t.sure >= WEAK { n += 1 }
+    } } }
+    n >= 2
+}
+
+priv fn weak_piece(f: Option<Piece>) -> bool {
+    match f { .None => true, .Some(p) => { for t in p.words { if t.sure < WEAK { return true } }; false } }
 }
 
 priv fn tokens_of(r: Reader, parts: [Part], right: bool) -> Vec<Token> {
@@ -246,22 +269,22 @@ priv fn most_used(r: Reader, parts: [Part], first: u64) -> u64 {
     best
 }
 
-priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64) -> Option<Piece> {
+priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Option<Piece> {
     let s = p.strips.list[i]
     if in_picture(p, s) && (s.letters < 4 || (s.x1 - s.x0) < 2 * (s.y1 - s.y0)) { return .None }
     let parts = read_with(r, p, i, first, room_for(r, first))
-    if in_doubt(parts) { for m in 0..r.models.len() { if m != first { parts = better_of(parts, read_with(r, p, i, m, room_for(r, m))) } } }
+    if in_doubt(parts) { for m in 0..r.models.len() { if m != first { parts = better_of(r, strict, parts, read_with(r, p, i, m, room_for(r, m))) } } }
     // A little more or less paper around the letters often makes the difference.
     if in_doubt(parts) {
         let m = most_used(r, parts, first)
-        for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(parts, read_with(r, p, i, m, room)) } }
+        for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(r, strict, parts, read_with(r, p, i, m, room)) } }
     }
     // Something from the line above or below may stand in the way.
     let lost = like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0)
     if lost && part_sure(parts) < BAD {
         for m in 0..r.models.len() { for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
             let new = read_with(r, p, i, m, room)
-            if part_sure(new) > part_sure(parts) { parts = new }
+            if part_sure(new) > part_sure(parts) && !(strict && only_looks_arabic(r, parts, new, -1.0, 1.0e9)) { parts = new }
         } }
     }
     if parts.is_empty() { return if lost { .Some(unread(s)) } else { .None } }
@@ -314,7 +337,7 @@ priv fn is_amount(s: str) -> bool {
 }
 
 /// Where a run of words is in doubt, takes what another model reads there if that is surer.
-priv fn better_of(move old: Vec<Part>, new: [Part]) -> Vec<Part> {
+priv fn better_of(r: Reader, strict: bool, move old: Vec<Part>, new: [Part]) -> Vec<Part> {
     let out: Vec<Part> = []
     let i: u64 = 0
     if old.is_empty() { for t in new { out.push(t.clone()) } }
@@ -330,11 +353,26 @@ priv fn better_of(move old: Vec<Part>, new: [Part]) -> Vec<Part> {
         for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { there.push(t.word.clone()) } }
         // The Arabic model is often sure of numbers that it reads wrongly.
         let ahead = if plain { 30.0 } else { 0.0 }
-        if mean_sure(there) + ahead > mean_sure(here) { for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { out.push(t.clone()) } } }
+        if mean_sure(there) + ahead > mean_sure(here) && !(strict && only_looks_arabic(r, old[i..j], new, lo, hi)) { for t in new { let mid = (t.word.left + t.word.right) / 2.0; if mid > lo && mid < hi { out.push(t.clone()) } } }
         else { for k in i..j { out.push(old[k].clone()) } }
         i = j
     }
     out
+}
+
+/// In a picture's scribbles or a strange typeface the Arabic model finds an Arabic one or two. Where the
+/// other model read before, it needs some letters, and to be sure of them.
+priv fn only_looks_arabic(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64) -> bool {
+    for t in old { if r.right[t.model] { return false } }
+    let (sum, all, arabic, asked) = (0.0f64, 0u64, 0u64, false)
+    for t in new {
+        let mid = (t.word.left + t.word.right) / 2.0
+        if mid <= lo || mid >= hi { continue }
+        if !r.right[t.model] { return false }
+        asked = true
+        for l in t.word.letters { all += 1; sum += t.word.sure; if r.models[t.model].letters[l.to_u64()].turn is .Right { arabic += 1 } }
+    }
+    asked && (arabic < 3 || arabic * 3 < all || sum < 80.0 * all.to_f64())
 }
 
 priv fn sides_of(r: Reader, parts: [Part]) -> Vec<Side> {
