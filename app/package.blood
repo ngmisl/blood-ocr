@@ -5,7 +5,7 @@ Package {
     entry: "blood_ocr.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "ocr", caps: [] }
+        Dep { name: "ocr", caps: [.Scheduler] }
         Dep { name: "image", source: .Blood, caps: [] }
     ]
 }
