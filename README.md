@@ -42,9 +42,9 @@ scanners use for black and white (Group 3 and 4). It finds the language itself, 
 
 Take the latest Blood. Nothing here is pinned to a version.
 
-As a package in another Blood project, without any permission of its own:
+As a package in another Blood project. The only permission it asks for is to use several cores:
 
-    Dep { name: "ocr", source: .Git { url: "https://github.com/ngmisl/blood-ocr", branch: "main", path: "ocr" }, caps: [] }
+    Dep { name: "ocr", source: .Git { url: "https://github.com/ngmisl/blood-ocr", branch: "main", path: "ocr" }, caps: [.Scheduler] }
 
 ## Compared with Tesseract
 

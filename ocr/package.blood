@@ -1,8 +1,8 @@
 /// Reads text from pictures, with the trained models of Tesseract built in.
-/// It gets a picture and gives back words: no file, no network, no clock, no `unsafe`.
+/// It gets a picture and gives back words: no file, no network, no clock, no `unsafe`. It may use several cores.
 Package {
     name: "ocr"
     version: "0.1.0"
-    caps: []
+    caps: [.Scheduler]
     deps: [Dep { name: "image", source: .Blood, caps: [] }]
 }
