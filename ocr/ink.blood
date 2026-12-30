@@ -242,13 +242,22 @@ priv fn turn_dark_areas(mut g: Gray, size: i64) -> bool {
         while y1 < g.h && y1 < a.y1.to_u64() * t + t && row_mean(g, y1, x0, x1) * 100 < light * 70 { y1 += 1 }
         while x0 > 0 && x0 + t > a.x0.to_u64() * t && column_mean(g, x0 - 1, y0, y1) * 100 < light * 70 { x0 -= 1 }
         while x1 < g.w && x1 < a.x1.to_u64() * t + t && column_mean(g, x1, y0, y1) * 100 < light * 70 { x1 += 1 }
+        // A tile at the edge may hold some paper.
+        for _ in 0..t {
+            if y1 - y0 < 2 * t || x1 - x0 < 2 * t { break }
+            if row_mean(g, y0, x0, x1) * 100 >= light * 70 { y0 += 1 }
+            if row_mean(g, y1 - 1, x0, x1) * 100 >= light * 70 { y1 -= 1 }
+            if column_mean(g, x0, y0, y1) * 100 >= light * 70 { x0 += 1 }
+            if column_mean(g, x1 - 1, y0, y1) * 100 >= light * 70 { x1 -= 1 }
+        }
         let count = Vec.filled(256, 0u64)
         for y in y0..y1 { for x in x0..x1 { count[g.px[y * g.w + x].to_u64()] += 1 } }
         let (ground, sum) = (0u32, 0u64)
         for v in 0..256 { sum += count[v]; if sum * 2 >= (y1 - y0) * (x1 - x0) { ground = v.to_u32(); break } }
-        // Small bold letters make dark tiles too, but no dark ground from edge to edge.
-        let rim = std.num.max(std.num.max(row_mean(g, y0, x0, x1), row_mean(g, y1 - 1, x0, x1)), std.num.max(column_mean(g, x0, y0, y1), column_mean(g, x1 - 1, y0, y1)))
-        if ground * 100 > light * 60 || rim * 100 > light * 75 { continue }
+        // Small bold letters make dark tiles too, but no dark ground that most of the area consists of.
+        let deep: u64 = 0
+        for v in 0..256 { if v * 100 < light.to_u64() * 60 { deep += count[v] } }
+        if deep * 100 < (y1 - y0) * (x1 - x0) * 62 { continue }
         for y in y0..y1 { for x in x0..x1 {
             let i = y * g.w + x
             let p = g.px[i].to_u32()

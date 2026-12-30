@@ -7,13 +7,22 @@ pub struct Reader {
     /// Does the model know letters that are read from the right?
     right: Vec<bool>,
     curves: Curves,
-    pub tune: Vec<f64>,
 }
 
 pub fn Reader.new(move models: Vec<Model>) -> Reader {
     let right: Vec<bool> = []
     for m in models { let any = false; for l in m.letters { any = any || l.turn is .Right }; right.push(any) }
-    Reader { models, right, curves: curves(), tune: [85.0, 0.2, 0.2, 0.2, 1.0, 3.0, 0.04, 0.04] }
+    Reader { models, right, curves: curves() }
+}
+
+/// Reads English and Arabic, with the models that are built in.
+pub fn Reader.built_in() -> Reader fails { BadModel } { Reader.new([unpack(ENG, ENG_SIZE)?, unpack(ARA, ARA_SIZE)?]) }
+
+priv fn unpack(packed: str, size: u64) -> Model fails { BadModel } {
+    let data = try {
+        std.compress.deflate.inflate_zlib(std.enc.base64_decode_vec(packed, .Standard)?, std.compress.deflate.Options { max_out: size })?
+    } catch { _ => fail BadModel { why: "a model that is built in is damaged" } }
+    load_model(data)?
 }
 
 /// A word with its place on the page, in points from the top left corner.
@@ -52,11 +61,11 @@ pub struct Page {
 
 /// Below this, a page seems to lie on its side or upside down, and the other ways are tried.
 priv const LYING: f64 = 55.0
-priv const SAMPLE: u64 = 6
+priv const SAMPLE: u64 = 4
 
 priv struct Sheet { g: Gray, ink: Ink, strips: Strips, pictures: Vec<Zone>, slant: f64 }
 
-priv fn lay_flat(move g: Gray, tune: [f64]) -> Sheet {
+priv fn lay_flat(move g: Gray) -> Sheet {
     let page = g
     let ink = collect(page.w, page.h, find_ink(page))
     let slant = slant_of(ink)
@@ -65,27 +74,29 @@ priv fn lay_flat(move g: Gray, tune: [f64]) -> Sheet {
     if turn_dark_areas(mut page, ink.size) { fresh = false }
     if !fresh { ink = collect(page.w, page.h, find_ink(page)) }
     let clean = ink_without_rules(ink)
-    let strips = find_strips(clean, tune)
+    let strips = find_strips(clean)
     let pictures = find_pictures(page, clean.size)
     Sheet { g: page, ink: clean, strips, pictures, slant }
 }
 
-pub fn read_page(r: Reader, move g: Gray) -> Page {
+pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     if g.w < 8 || g.h < 8 || r.models.is_empty() { return Page { pieces: [], w: g.w.to_f64(), h: g.h.to_f64(), slant: 0.0, quarters: 0 } }
-    let page = lay_flat(g, r.tune)
+    let page = lay_flat(g)
     let (first, sure) = which_model(r, page)
     let quarters: u64 = 0
     if sure < LYING {
         let turned = Gray { w: page.g.w, h: page.g.h, px: page.g.px.clone() }
         for q in 1..4 {
             turned = quarter(turned)
-            let other = lay_flat(Gray { w: turned.w, h: turned.h, px: turned.px.clone() }, r.tune)
+            let other = lay_flat(Gray { w: turned.w, h: turned.h, px: turned.px.clone() })
             let (m, s) = which_model(r, other)
             if s > sure + 10.0 { page = other; first = m; sure = s; quarters = q }
         }
     }
     let pieces: Vec<Piece> = []
-    for i in 0..page.strips.list.len() { if read_strip(r, page, i, first) is .Some(p) { pieces.push(p) } }
+    let ids: Vec<u64> = []
+    for i in 0..page.strips.list.len() { ids.push(i) }
+    for p in std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Option<Piece> { read_strip(r, page, i, first) }) { if p is .Some(x) { pieces.push(x.clone()) } }
     Page { pieces, w: page.g.w.to_f64(), h: page.g.h.to_f64(), slant: page.slant, quarters }
 }
 
@@ -95,35 +106,49 @@ priv fn plausible(p: Sheet, s: Strip, words: [Token]) -> bool {
     for w in words { let l = letters_long(w.text); sum += w.sure * l.to_f64(); n += l }
     let sure = sum / std.num.max(1, n).to_f64()
     if sure < LEAST { return false }
-    let (w, h, near) = (p.ink.w.to_i64(), p.ink.h.to_i64(), p.ink.size / 2)
-    if n <= 3 && w > 20 * p.ink.size && (s.x1 <= near + 6 || s.x0 >= w - near - 6 || s.y1 <= near + 6 || s.y0 >= h - near - 6) { return false }
+    let says = false
+    for t in words { for c in t.text.chars() { says = says || !(BARS.find_index({ b => b == c }) is .Some(_)) } }
+    if !says { return false }
+    let (w, h, size) = (p.ink.w.to_i64(), p.ink.h.to_i64(), p.ink.size)
+    if n <= 3 {
+        let near = std.num.max(size / 2 + 6, w / 40)
+        if w > 20 * size && (s.x1 <= near || s.x0 >= w - near || s.y1 <= near || s.y0 >= h - near) { return false }
+        if s.y1 - s.y0 < size / 2 { return false }
+    }
     for z in p.pictures { if s.x0 >= z.x0 && s.x1 <= z.x1 && s.y0 >= z.y0 && s.y1 <= z.y1 { return sure >= 85.0 && n > 3 } }
     true
 }
 
+/// | [ ] { } / \ : ' `, alone they are no text but what is left of a frame.
+priv const BARS: [u32; 11] = [0x7c, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x5c, 0x3a, 0x27, 0x60, 0x20]
+
 /// Pieces less sure than this are no text.
 priv const LEAST: f64 = 50.0
 
-/// Reads the longest pieces with every model, and says which one did best and how well.
-priv fn which_model(r: Reader, p: Sheet) -> (u64, f64) {
+/// Reads the longest pieces with one model after the other, and says which one did best and how well.
+priv fn which_model(r: Reader, p: Sheet) -> (u64, f64) needs { std.tasks.Tasks } {
     let ids: Vec<u64> = []
     for i in 0..p.strips.list.len() { ids.push(i) }
     ids.sort_by { (a: u64, b: u64) -> Ordering => (p.strips.list[b].x1 - p.strips.list[b].x0).cmp(p.strips.list[a].x1 - p.strips.list[a].x0) }
+    ids.truncate(SAMPLE)
     let (best, top) = (0u64, -1.0f64)
     for m in 0..r.models.len() {
-        let (sum, n) = (0.0f64, 0.0f64)
-        for k in 0..std.num.min(SAMPLE, ids.len()) {
-            let (g, _) = cut_out(p.g, p.ink, p.strips, ids[k], room_for(r, m))
+        let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> (f64, f64) {
+            let (g, _) = cut_out(p.g, p.ink, p.strips, i, room_for(r, m))
             let words = read_line(r.models[m], r.curves, g)
-            let l = letters_of(words)
-            sum += mean_sure(words) * l
-            n += l
-        }
+            (mean_sure(words) * letters_of(words), letters_of(words))
+        })
+        let (sum, n) = (0.0f64, 0.0f64)
+        for (s, l) in found { sum += s; n += l }
         let mean = if n == 0.0 { 0.0 } else { sum / n }
         if mean > top { top = mean; best = m }
+        if mean >= CLEAR { break }
     }
     (best, top)
 }
+
+/// So sure is only the right model.
+priv const CLEAR: f64 = 88.0
 
 priv fn letters_of(w: [Word]) -> f64 { let n: u64 = 0; for x in w { n += x.letters.len() }; n.to_f64() }
 
@@ -133,13 +158,16 @@ priv fn mean_sure(w: [Word]) -> f64 {
     if n == 0.0 { 0.0 } else { sum / n }
 }
 
+/// Below this, a word is read again: with the other models and with other margins.
+priv const WEAK: f64 = 85.0
+
 /// `doubt`: worth a second look with another model. `plain`: no Arabic letters, but read with the Arabic model.
 priv struct Part { word: Word, model: u64, doubt: bool, plain: bool }
 
 /// Weak words, and what has no Arabic letters but was read with the Arabic model: it often drops digits.
 priv fn part_of(r: Reader, w: Word, model: u64) -> Part {
     let plain = r.right[model] && !has_right(r.models[model], w)
-    Part { word: w.clone(), model, doubt: w.sure < r.tune[0] || plain, plain }
+    Part { word: w.clone(), model, doubt: w.sure < WEAK || plain, plain }
 }
 
 priv fn has_right(m: Model, w: Word) -> bool { for l in w.letters { if m.letters[l.to_u64()].turn is .Right { return true } }; false }
@@ -178,8 +206,7 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64) -> Option<Piece> {
     // A little more or less paper around the letters often makes the difference.
     if in_doubt(parts) {
         let m = most_used(r, parts, first)
-        if r.tune[5] >= 2.0 { parts = better_of(parts, read_with(r, p, i, m, (r.tune[1], r.tune[2]))) }
-        if r.tune[5] >= 3.0 && in_doubt(parts) { parts = better_of(parts, read_with(r, p, i, m, (r.tune[6], r.tune[7]))) }
+        for room in [(0.2f64, 0.2f64), (0.04, 0.04)] { if in_doubt(parts) { parts = better_of(parts, read_with(r, p, i, m, room)) } }
     }
     if parts.is_empty() { return .None }
     let right = votes_right(r, parts)
@@ -191,7 +218,38 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64) -> Option<Piece> {
         out.push(Token { text, sure: t.word.sure, known: t.word.known, x0: t.word.left, x1: t.word.right })
     }
     if out.is_empty() || !plausible(p, s, out) { return .None }
+    join_amounts(mut out)
     .Some(Piece { words: out, x0: s.x0.to_f64(), x1: s.x1.to_f64(), base: s.base.to_f64(), size: (s.y1 - s.y0).to_f64(), right })
+}
+
+/// `4,917. 20` and `500, 842.00` are one amount each: letters of a fixed width leave wide gaps at the points.
+priv fn join_amounts(mut words: Vec<Token>) {
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        let (a, b) = (words[i].text.clone(), words[i + 1].text.clone())
+        let pair = (a.ends_with(",") && is_amount("$a$b") && b.len() >= 6) || (a.ends_with(".") && b.len() == 2 && a.len() > 5 && is_amount("$a$b"))
+        if !pair { i += 1; continue }
+        words[i].text = "$a$b"
+        words[i].sure = std.f64.min(words[i].sure, words[i + 1].sure)
+        words[i].x0 = std.f64.min(words[i].x0, words[i + 1].x0)
+        words[i].x1 = std.f64.max(words[i].x1, words[i + 1].x1)
+        for k in i + 1..words.len() - 1 { words.swap(k, k + 1) }
+        words.truncate(words.len() - 1)
+    }
+}
+
+/// Digits in groups of three with a comma between them, then a point and two digits.
+priv fn is_amount(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    if n < 8 || b[n - 3] != '.' { return false }
+    for i in 0..n {
+        let digit = b[i] >= '0' && b[i] <= '9'
+        if i == n - 3 { continue }
+        let comma = i < n - 3 && (n - 3 - i) % 4 == 0
+        if comma && (b[i] != ',' || i == 0) || !comma && !digit { return false }
+    }
+    true
 }
 
 /// Where a run of words is in doubt, takes what another model reads there if that is surer.

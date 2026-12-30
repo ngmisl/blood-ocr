@@ -2,18 +2,13 @@ namespace blood_ocr
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
-    let models: Vec<ocr.Model> = []
-    for l in ["eng", "ara"] {
-        let data = std.sys.Fs.read("/usr/share/tesseract-ocr/5/tessdata/$l.traineddata")?
-        models.push(ocr.load_model(data) catch { ocr.BadModel { why } => { std.sys.Stdio.eprintln(why); return 2 } })
-    }
-    let r = ocr.Reader.new(models)
-    let t = std.sys.Env.var("TUNE") ?? ""
-    if !t.is_empty() { let k: u64 = 0; for x in std.text.split(t, ",") { r.tune[k] = (std.num.parse_f64(x) catch { _ => 0.0 }); k += 1 } }
-    for a in args {
-        let g = ocr.gray_of(image.decode(std.sys.Fs.read(a)?, image.Caps.default()) catch { _ => { std.sys.Stdio.eprintln("no picture"); return 2 } })
-        let p = ocr.read_page(r, g)
-        std.sys.Stdio.write_out("== $a slant ${p.slant} quarters ${p.quarters} pieces ${p.pieces.len()}\n${ocr.page_text(p, true)}")?
+    let r = ocr.Reader.built_in() catch { ocr.BadModel { why } => { std.sys.Stdio.eprintln(why); return 2 } }
+    provide { std.tasks.PoolTasks } {
+        for a in args {
+            let g = ocr.gray_of(image.decode(std.sys.Fs.read(a)?, image.Caps.default()) catch { _ => { std.sys.Stdio.eprintln("no picture"); return 2 } })
+            let p = ocr.read_page(r, g)
+            std.sys.Stdio.write_out("== $a slant ${p.slant} quarters ${p.quarters} pieces ${p.pieces.len()}\n${ocr.page_text(p, true)}")?
+        }
     }
     0
 }

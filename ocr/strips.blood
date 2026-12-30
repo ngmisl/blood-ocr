@@ -1,6 +1,7 @@
 /// Finds the pieces of text on a page: a line in a column, or what stands in a cell of a table.
 namespace ocr
 
+@derive(Copy)
 priv struct Strip {
     x0: i64, x1: i64,
     /// From the tops of the tall letters to the feet of the low ones.
@@ -30,7 +31,7 @@ priv fn rule_between(ink: Ink, x0: i64, x1: i64, y: i64) -> bool {
     false
 }
 
-priv fn find_strips(ink: Ink, tune: [f64]) -> Strips {
+priv fn find_strips(ink: Ink) -> Strips {
     let n = ink.blobs.len()
     let of_blob = Vec.filled(n, NO_STRIP)
     let size = ink.size
@@ -70,7 +71,7 @@ priv fn find_strips(ink: Ink, tune: [f64]) -> Strips {
     join_strips(mut list, mut groups, ink)
     for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
     add_dots(ink, mut list, mut of_blob)
-    give_room(mut list, size, tune)
+    give_room(mut list, size)
     Strips { list, of_blob }
 }
 
@@ -131,13 +132,16 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
 /// Dots, commas and accents go to the piece they are next to. A dash on its own is a piece too.
 priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
     let size = ink.size
-    let whole = list.len()
+    // As the letters alone have it: a piece that grows with its dots would reach for those of the next line.
+    let first: Vec<Strip> = []
+    for s in list { first.push(s) }
     for i in 0..ink.blobs.len() {
         let b = ink.blobs[i]
         if of_blob[i] != NO_STRIP || b.area < 3 || high(b) > 2 * size || wide(b) > 4 * size { continue }
+        if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
-        for s in 0..whole {
-            let t = list[s]
+        for s in 0..first.len() {
+            let t = first[s]
             let high = t.y1 - t.y0
             let side = std.num.max(0, -meet(b.x0, b.x1, t.x0, t.x1))
             let off = std.num.max(0, -meet(b.y0, b.y1, t.y0, t.y1))
@@ -151,7 +155,7 @@ priv fn add_dots(ink: Ink, mut list: Vec<Strip>, mut of_blob: Vec<u32>) {
             let sign = std.num.max(wide(b), high(b)) * 6 >= size && b.area * 2 >= wide(b) * high(b) && b.x0 >= list[s].x0 && b.x1 <= list[s].x1
             let (y0, y1) = if sign { (std.num.min(list[s].y0, b.y0), std.num.max(list[s].y1, b.y1)) } else { (list[s].y0, list[s].y1) }
             list[s] = Strip { x0: std.num.min(list[s].x0, b.x0), x1: std.num.max(list[s].x1, b.x1), y0, y1, ..list[s] }
-        } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) && !in_dashes(ink, i) {
+        } else if wide(b) * 10 >= 4 * size && wide(b) > 2 * high(b) && b.area * 2 > wide(b) * high(b) {
             let mid = (b.y0 + b.y1) / 2
             of_blob[i] = list.len().to_u32()
             list.push(Strip { x0: b.x0, x1: b.x1, y0: mid - size / 2, y1: mid + size / 2, base: mid + size * 4 / 10, letters: 1 })
@@ -168,7 +172,7 @@ priv fn in_dashes(ink: Ink, i: u64) -> bool {
 
 /// The network wants to see a line with the room for tall and for low letters, also where there are
 /// none, as with "2026". The neighbours in the same row know how much that is.
-priv fn give_room(mut list: Vec<Strip>, size: i64, tune: [f64]) {
+priv fn give_room(mut list: Vec<Strip>, size: i64) {
     let seen: Vec<(i64, i64)> = []
     for s in list { seen.push((s.y0, s.y1)) }
     for a in 0..list.len() {
@@ -184,8 +188,8 @@ priv fn give_room(mut list: Vec<Strip>, size: i64, tune: [f64]) {
         // Nothing hangs below the line: leave room for it.
         let low = y1 - list[a].base
         let tall = list[a].base - y0
-        if low * 5 < tall { y1 = list[a].base + scaled(tall, tune[3]) }
-        if tall * 10 < size * 9 && (seen[a].1 - seen[a].0) * 10 < size * 9 && high * 2 > size { y0 = std.num.min(y0, list[a].base - scaled(size, tune[4])) }
+        if low * 5 < tall { y1 = list[a].base + tall / 5 }
+        if tall * 10 < size * 9 && (seen[a].1 - seen[a].0) * 10 < size * 9 && high * 2 > size { y0 = std.num.min(y0, list[a].base - size) }
         list[a].y0 = y0
         list[a].y1 = y1
     }

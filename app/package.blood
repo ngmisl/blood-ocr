@@ -3,7 +3,7 @@ Package {
     name: "blood_ocr"
     version: "0.1.0"
     entry: "blood_ocr.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "ocr", caps: [] }
         Dep { name: "image", source: .Blood, caps: [] }
