@@ -177,7 +177,9 @@ priv fn find_strips(ink: Ink) -> Strips {
     for _ in list { groups.push([]) }
     for i in ids { groups[of_blob[i.to_u64()].to_u64()].push(i) }
     for s in 0..list.len() { list[s] = measure(ink, groups[s]) }
-    join_strips(mut list, mut groups, ink, grid)
+    join_strips(mut list, mut groups, ink, grid, false)
+    join_strips(mut list, mut groups, ink, grid, true)
+    part_lines(mut list, mut groups, ink)
     for s in 0..groups.len() { for i in groups[s] { of_blob[i.to_u64()] = s.to_u32() } }
     add_dots(ink, mut list, mut of_blob)
     give_room(mut list, size)
@@ -240,7 +242,7 @@ priv fn drop_of(s: Strip, b: Blob) -> i64 { std.f64.round(drop_at(s, (b.x0 + b.x
 priv fn seen_at(s: Strip, x: f64) -> Strip { let d = std.f64.round(drop_at(s, std.f64.min(std.f64.max(x, s.x0.to_f64()), s.x1.to_f64()))).to_i64(); Strip { y0: s.y0 + d, y1: s.y1 + d, base: s.base + d, ..s } }
 
 /// Pieces of one line that the letters alone didn't bring together.
-priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, grid: Cells) {
+priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, grid: Cells, signs: bool) {
     let again = true
     while again {
         again = false
@@ -255,7 +257,7 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, g
                 let gap = -meet(p.x0, p.x1, q.x0, q.x1)
                 let level = meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 6 * std.num.min(hp, hq) && std.num.max(hp, hq) * 10 <= 22 * std.num.min(hp, hq)
                 // Dots and signs of Arabic letters, right above or below them.
-                let sign = std.num.min(hp, hq) * 10 < 6 * std.num.max(hp, hq) && gap * 5 < -ink.size && -meet(p.y0, p.y1, q.y0, q.y1) * 4 < std.num.max(hp, hq) && std.num.min(p.x1 - p.x0, q.x1 - q.x0) < 2 * ink.size && std.num.max(p.letters, q.letters) > 2
+                let sign = signs && std.num.min(hp, hq) * 10 < 6 * std.num.max(hp, hq) && gap * 5 < -ink.size && -meet(p.y0, p.y1, q.y0, q.y1) * 4 < std.num.max(hp, hq) && std.num.min(p.x1 - p.x0, q.x1 - q.x0) < 2 * ink.size && std.num.max(p.letters, q.letters) > 2
                 let inside = gap < 0 && meet(p.y0, p.y1, q.y0, q.y1) * 10 >= 9 * std.num.min(hp, hq)
                 let y = (std.num.max(p.y0, q.y0) + std.num.min(p.y1, q.y1)) / 2
                 let (from, to) = (std.num.min(p.x1, q.x1), std.num.max(p.x0, q.x0))
@@ -274,6 +276,43 @@ priv fn join_strips(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink, g
                 } else { b += 1 }
             }
             a += 1
+        }
+    }
+}
+
+/// Two lines that a comma or a bracket holds together become two pieces again.
+priv fn part_lines(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
+    let a: u64 = 0
+    while a < list.len() && list.len() < 100_000 {
+        let highs: Vec<i64> = []
+        for i in groups[a] { highs.push(high(ink.blobs[i.to_u64()])) }
+        highs.sort()
+        let usual = highs[highs.len() * 3 / 4]
+        let n = highs.len()
+        a += 1
+        if n < 8 || (list[a - 1].y1 - list[a - 1].y0) * 10 < 20 * usual { continue }
+        let mids: Vec<i64> = []
+        for i in groups[a - 1] { let b = ink.blobs[i.to_u64()]; mids.push(b.y0 + b.y1 - 2 * drop_of(list[a - 1], b)) }
+        let sorted = mids.clone()
+        sorted.sort()
+        // A band that next to no letter has its middle in, with letters above and below.
+        let cut: Option<i64> = .None
+        let k = n / 5
+        while k + n / 5 < n && cut is .None {
+            let j = k
+            while j < n && sorted[j] < sorted[k] + usual { j += 1 }
+            if j < n && (j - k - 1) * 30 <= n && n - j >= n / 5 { cut = .Some(sorted[k] + usual / 2) }
+            k += 1
+        }
+        if cut is .Some(at) {
+            let (up, down): (Vec<u32>, Vec<u32>) = ([], [])
+            for m in 0..n { if mids[m] <= at { up.push(groups[a - 1][m]) } else { down.push(groups[a - 1][m]) } }
+            if up.is_empty() || down.is_empty() { continue }
+            list[a - 1] = measure(ink, up)
+            list.push(measure(ink, down))
+            groups[a - 1] = up
+            groups.push(down)
+            a -= 1
         }
     }
 }

@@ -255,7 +255,7 @@ priv fn weigh(all: [Bit], rows: [Row], g: Gutter) -> Gutter {
     }
     let none = Gutter { weight: 0, ..g }
     if left_rows < 3 || right_rows < 3 { return none }
-    let full = left_ink >= 0.6 * (g.lo - left_edge) * left_rows.to_f64() && right_ink >= 0.6 * (right_edge - g.hi) * right_rows.to_f64()
+    let full = left_ink >= 0.5 * (g.lo - left_edge) * left_rows.to_f64() && right_ink >= 0.5 * (right_edge - g.hi) * right_rows.to_f64()
     let wordy = full && left / left_rows >= 18 && right / right_rows >= 18
     let uneven = left_only >= 3 && right_only >= 3 && left_only + right_only > both
     if !wordy && !uneven { return none }
