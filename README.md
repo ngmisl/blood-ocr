@@ -15,7 +15,8 @@ computer and sends nothing anywhere: by its package file it may read files and p
 It cannot open a network connection or start another program.
 
 It says what it is not sure of. Doubtful words are marked `[?]`, and a line that it finds but cannot read
-becomes a `[?]` of its own instead of going missing.
+becomes a `[?]` of its own instead of going missing. Letters so faint that a person would hardly notice them
+are left out: that is where orders for language models can hide.
 
 More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/awesome-blood/).
 
@@ -36,8 +37,8 @@ More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/aweso
     Door handle, brass | 8 | 46.25 | 370.00
     Total | 65 | 8,135.50
 
-It reads PNG, JPEG, WebP, BMP, GIF and TIFF, with all pages of a TIFF, also in the fax compression that
-scanners use for black and white (Group 3 and 4). It finds the language itself, line by line; `--eng` or
+It reads PNG, JPEG, WebP, BMP, GIF, JBIG2 and TIFF, with all pages of a TIFF, also in the fax compression
+that scanners use for black and white (Group 3 and 4). It does not read JPEG 2000. It finds the language itself, line by line; `--eng` or
 `--ara` leaves the other one out. Pages may lie askew or be turned by a quarter or a half.
 
 Take the latest Blood. Nothing here is pinned to a version.
@@ -117,10 +118,15 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-18 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
-languages, a TIFF of two pages), the order of columns and tables, noise and empty pages, and the fax codes. All
-text in the samples is invented. Beyond that, the fax decoder gave the same points as libtiff on 552 pictures
-and 22 rarer variants, and 400 damaged files led to no crash.
+22 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
+languages, a TIFF of two pages, JBIG2), the order of columns and tables, faint letters, noise and empty pages,
+and the codes of fax and JBIG2. All text in the samples is invented.
+
+Beyond that, the fax decoder gave the same points as libtiff on 552 pictures and 22 rarer variants, and 400
+damaged files led to no crash. The JBIG2 decoder got all of
+[SerenityOS's 120 test files](https://github.com/SerenityOS/serenity/tree/master/Tests/LibGfx/test-inputs/jbig2)
+right, point by point, and 45 packed real scans the same as jbig2dec. 1,500 damaged files led to no crash, and
+none took longer than four seconds.
 
 ## Licence
 

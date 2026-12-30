@@ -1,0 +1,860 @@
+/// JBIG2, the way many scanners pack black and white pages (ITU-T T.88): equal letters are kept once,
+/// and only their places are written down.
+namespace ocr
+
+/// Points as 0 for paper and 1 for ink, row by row.
+priv struct Bitmap { w: u64, h: u64, px: Vec<u8> }
+
+priv fn damaged(why: str) -> NoPicture { NoPicture { why: "damaged JBIG2: $why" } }
+
+/// Pays for `n` points from what one picture may cost, so that a small file cannot keep us busy for hours.
+priv fn spend(mut left: u64, n: u64) fails { NoPicture } { if n > left { fail damaged("it claims too much") }; left -= n }
+
+priv fn blank_bitmap(w: u64, h: u64, v: u8, mut left: u64) -> Bitmap fails { NoPicture } {
+    if w > 10_000_000 || h > 1_000_000 || w * h > MOST_POINTS { fail damaged("a picture too large") }
+    spend(mut left, w * h + 16)?
+    Bitmap { w, h, px: Vec.filled(w * h, v) }
+}
+
+priv fn bit_at(b: Bitmap, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= b.w.to_i64() || y >= b.h.to_i64() { return 0 }
+    b.px[y.to_u64() * b.w + x.to_u64()].to_u32()
+}
+
+/// Lays `s` on `to`: 0 or, 1 and, 2 exclusive or, 3 its opposite, 4 in place of what was there.
+priv fn lay_bitmap(mut to: Bitmap, s: Bitmap, x: i64, y: i64, how: u64, mut left: u64) fails { NoPicture } {
+    spend(mut left, s.w * s.h / 4 + 1)?
+    let (x0, x1) = (std.num.max<i64>(0, 0 - x), std.num.min<i64>(s.w.to_i64(), to.w.to_i64() - x))
+    if x1 <= x0 { return }
+    for j in 0..s.h {
+        let r = y + j.to_i64()
+        if r < 0 || r >= to.h.to_i64() { continue }
+        let (from, at) = (j * s.w, r.to_u64() * to.w)
+        for i in x0..x1 {
+            let v = s.px[from + i.to_u64()]
+            let k = at + (x + i).to_u64()
+            to.px[k] = match how { 0 => to.px[k] | v, 1 => to.px[k] & v, 2 => to.px[k] ^ v, 3 => 1 - (to.px[k] ^ v), _ => v }
+        }
+    }
+}
+
+/// How likely the rarer bit is in each state of a context, and which states follow: Table E.1.
+priv const STATES: [(u32, u8, u8, u8); 47] = [
+    (0x5601, 1, 1, 1), (0x3401, 2, 6, 0), (0x1801, 3, 9, 0), (0x0AC1, 4, 12, 0), (0x0521, 5, 29, 0), (0x0221, 38, 33, 0), (0x5601, 7, 6, 1), (0x5401, 8, 14, 0),
+    (0x4801, 9, 14, 0), (0x3801, 10, 14, 0), (0x3001, 11, 17, 0), (0x2401, 12, 18, 0), (0x1C01, 13, 20, 0), (0x1601, 29, 21, 0), (0x5601, 15, 14, 1), (0x5401, 16, 14, 0),
+    (0x5101, 17, 15, 0), (0x4801, 18, 16, 0), (0x3801, 19, 17, 0), (0x3401, 20, 18, 0), (0x3001, 21, 19, 0), (0x2801, 22, 19, 0), (0x2401, 23, 20, 0), (0x2201, 24, 21, 0),
+    (0x1C01, 25, 22, 0), (0x1801, 26, 23, 0), (0x1601, 27, 24, 0), (0x1401, 28, 25, 0), (0x1201, 29, 26, 0), (0x1101, 30, 27, 0), (0x0AC1, 31, 28, 0), (0x09C1, 32, 29, 0),
+    (0x08A1, 33, 30, 0), (0x0521, 34, 31, 0), (0x0441, 35, 32, 0), (0x02A1, 36, 33, 0), (0x0221, 37, 34, 0), (0x0141, 38, 35, 0), (0x0111, 39, 36, 0), (0x0085, 40, 37, 0),
+    (0x0049, 41, 38, 0), (0x0025, 42, 39, 0), (0x0015, 43, 40, 0), (0x0009, 44, 41, 0), (0x0005, 45, 42, 0), (0x0001, 45, 43, 0), (0x5601, 46, 46, 0),
+]
+
+/// The arithmetic decoder of Annex E.
+priv struct Arith { data: Vec<u8>, at: u64, c: u32, a: u32, ct: u32 }
+
+priv fn new_arith(data: [u8]) -> Arith {
+    let d = Arith { data: data.to_vec(), at: 0, c: 0, a: 0x8000, ct: 0 }
+    d.c = arith_byte(d, 0) << 16
+    next_byte(mut d)
+    d.c = d.c << 7
+    d.ct -= 7
+    move d
+}
+
+/// Behind the end come the bytes of a mark, as at a proper end.
+priv fn arith_byte(d: Arith, at: u64) -> u32 { if at < d.data.len() { d.data[at].to_u32() } else { 255 } }
+
+priv fn next_byte(mut d: Arith) {
+    if arith_byte(d, d.at) == 255 {
+        let b = arith_byte(d, d.at + 1)
+        if b > 0x8F { d.c += 0xFF00; d.ct = 8 } else { d.at += 1; d.c += b << 9; d.ct = 7 }
+    } else { d.at += 1; d.c += arith_byte(d, d.at) << 8; d.ct = 8 }
+}
+
+/// One bit. A context holds its state and, in the lowest bit, what it takes for more likely.
+priv fn arith_bit(mut d: Arith, mut cx: Vec<u8>, i: u64) -> u32 {
+    let old = cx[i]
+    let (q, up, down, turn) = STATES[(old >> 1).to_u64()]
+    let likely = old & 1
+    d.a -= q
+    let bit = likely
+    if d.c >> 16 < q {
+        if d.a < q { cx[i] = up << 1 | likely } else { bit = 1 - likely; cx[i] = down << 1 | (likely ^ turn) }
+        d.a = q
+    } else {
+        d.c -= q << 16
+        if d.a & 0x8000 != 0 { return likely.to_u32() }
+        if d.a < q { bit = 1 - likely; cx[i] = down << 1 | (likely ^ turn) } else { cx[i] = up << 1 | likely }
+    }
+    while d.a & 0x8000 == 0 {
+        if d.ct == 0 { next_byte(mut d) }
+        d.a = d.a << 1
+        d.c = d.c << 1
+        d.ct -= 1
+    }
+    bit.to_u32()
+}
+
+/// How many bits a number has and where its range begins: Annex A.
+priv const SPANS: [(u64, i64); 6] = [(2, 0), (4, 4), (6, 20), (8, 84), (12, 340), (32, 4436)]
+
+/// A whole number, or nothing for the mark that ends a row.
+priv fn arith_number(mut d: Arith, mut cx: Vec<u8>) -> Option<i64> {
+    let past: u64 = 1
+    let minus = number_bit(mut d, mut cx, mut past) == 1
+    let k: u64 = 0
+    while k < 5 && number_bit(mut d, mut cx, mut past) == 1 { k += 1 }
+    let (n, low) = SPANS[k]
+    let v: i64 = 0
+    for _ in 0..n { v = v * 2 + number_bit(mut d, mut cx, mut past).to_i64() }
+    v += low
+    if minus && v == 0 { return .None }
+    .Some(if minus { 0 - v } else { v })
+}
+
+priv fn number_bit(mut d: Arith, mut cx: Vec<u8>, mut past: u64) -> u32 {
+    let b = arith_bit(mut d, mut cx, past)
+    past = if past < 256 { past * 2 + b.to_u64() } else { ((past * 2 + b.to_u64()) & 511) | 256 }
+    b
+}
+
+/// A code of prefixes, with the sorted lines of its table.
+priv struct Huff { lines: Vec<HuffLine>, first: Vec<u64>, from: Vec<u64> }
+
+/// `kind`: 0 ordinary, 1 everything below, 2 the mark that ends a row.
+@derive(Copy)
+priv struct HuffLine { len: u64, bits: u64, low: i64, kind: u8 }
+
+priv fn huff_of(lines: [HuffLine]) -> Huff {
+    // Codes go up by length, then in the order of the table.
+    let h = Huff { lines: [], first: [0], from: [0] }
+    let next: u64 = 0
+    for len in 1..=32u64 {
+        h.first.push(next)
+        h.from.push(h.lines.len())
+        for l in lines { if l.len == len { h.lines.push(l) } }
+        next = (next + h.lines.len() - h.from[len]) * 2
+    }
+    h.from.push(h.lines.len())
+    move h
+}
+
+/// The tables of Annex B, one word for each line: length of the code, bits behind it, where the range begins.
+/// `<` marks the line for everything below, `!` the end of a row.
+priv const TABLES: [str; 15] = [
+    "1,4,0 2,8,16 3,16,272 3,32,65808",
+    "1,0,0 2,0,1 3,0,2 4,3,3 5,6,11 6,32,75 6,0,0!",
+    "8,8,-256 1,0,0 2,0,1 3,0,2 4,3,3 5,6,11 8,32,-257< 7,32,75 6,0,0!",
+    "1,0,1 2,0,2 3,0,3 4,3,4 5,6,12 5,32,76",
+    "7,8,-255 1,0,1 2,0,2 3,0,3 4,3,4 5,6,12 7,32,-256< 6,32,76",
+    "5,10,-2048 4,9,-1024 4,8,-512 4,7,-256 5,6,-128 5,5,-64 4,5,-32 2,7,0 3,7,128 3,8,256 4,9,512 4,10,1024 6,32,-2049< 6,32,2048",
+    "4,9,-1024 3,8,-512 4,7,-256 5,6,-128 5,5,-64 4,5,-32 4,5,0 5,5,32 5,6,64 4,7,128 3,8,256 3,9,512 3,10,1024 5,32,-1025< 5,32,2048",
+    "8,3,-15 9,1,-7 8,1,-5 9,0,-3 7,0,-2 4,0,-1 2,1,0 5,0,2 6,0,3 3,4,4 6,1,20 4,4,22 4,5,38 5,6,70 5,7,134 6,7,262 7,8,390 6,10,646 9,32,-16< 9,32,1670 2,0,0!",
+    "8,4,-31 9,2,-15 8,2,-11 9,1,-7 7,1,-5 4,1,-3 3,1,-1 3,1,1 5,1,3 6,1,5 3,5,7 6,2,39 4,5,43 4,6,75 5,7,139 5,8,267 6,8,523 7,9,779 6,11,1291 9,32,-32< 9,32,3339 2,0,0!",
+    "7,4,-21 8,0,-5 7,0,-4 5,0,-3 2,2,-2 5,0,2 6,0,3 7,0,4 8,0,5 2,6,6 5,5,70 6,5,102 6,6,134 6,7,198 6,8,326 6,9,582 6,10,1094 7,11,2118 8,32,-22< 8,32,4166 2,0,0!",
+    "1,0,1 2,1,2 4,0,4 4,1,5 5,1,7 5,2,9 6,2,13 7,2,17 7,3,21 7,4,29 7,5,45 7,6,77 7,32,141",
+    "1,0,1 2,0,2 3,1,3 5,0,5 5,1,6 6,1,8 7,0,10 7,1,11 7,2,13 7,3,17 7,4,25 8,5,41 8,32,73",
+    "1,0,1 3,0,2 4,0,3 5,0,4 4,1,5 3,3,7 6,1,15 6,2,17 6,3,21 6,4,29 6,5,45 7,6,77 7,32,141",
+    "3,0,-2 3,0,-1 1,0,0 3,0,1 3,0,2",
+    "7,4,-24 6,2,-8 5,1,-4 4,0,-2 3,0,-1 1,0,0 3,0,1 4,0,2 5,1,3 6,2,5 7,4,9 7,32,-25< 7,32,25",
+]
+
+priv fn table_lines(n: u64) -> Vec<HuffLine> requires n >= 1 && n <= 15 {
+    let out: Vec<HuffLine> = []
+    for word in TABLES[n - 1].split(" ") {
+        let kind: u8 = if word.ends_with("<") { 1 } else if word.ends_with("!") { 2 } else { 0 }
+        let v: Vec<i64> = [0]
+        let (k, minus) = (0u64, false)
+        for c in std.bytes.of_str(word) {
+            if c == ',' { if minus { v[k] = 0 - v[k] }; v.push(0); k += 1; minus = false }
+            else if c == '-' { minus = true } else if c >= '0' && c <= '9' { v[k] = v[k] * 10 + (c - '0').to_i64() }
+        }
+        if minus { v[k] = 0 - v[k] }
+        out.push(HuffLine { len: v[0].to_u64(), bits: v[1].to_u64(), low: v[2], kind })
+    }
+    out
+}
+
+priv fn standard(n: u64) -> Huff requires n >= 1 && n <= 15 { huff_of(table_lines(n)) }
+
+priv fn take_bits(mut b: Bits, n: u64) -> u64 fails { NoPicture } {
+    if n == 0 { return 0 }
+    if b.at + n > 8 * b.data.len() + 64 { fail damaged("it ends too early") }
+    if n > 16 { let high = take_bits(mut b, n - 16)?; return high << 16 | take_bits(mut b, 16)? }
+    let v = peek_bits(b, n)
+    b.at += n
+    v
+}
+
+priv fn huff_line(mut b: Bits, h: Huff) -> u64 fails { NoPicture } {
+    let code: u64 = 0
+    for len in 1..=32u64 {
+        code = code * 2 + take_bits(mut b, 1)?
+        let n = h.from[len + 1] - h.from[len]
+        if code >= h.first[len] && code - h.first[len] < n { return h.from[len] + code - h.first[len] }
+    }
+    fail damaged("a code that does not exist")
+}
+
+priv fn huff_number(mut b: Bits, h: Huff) -> Option<i64> fails { NoPicture } {
+    let l = h.lines[huff_line(mut b, h)?]
+    if l.kind == 2 { return .None }
+    let v = take_bits(mut b, l.bits)?.to_i64()
+    .Some(if l.kind == 1 { l.low - v } else { l.low + v })
+}
+
+/// Which bits of a context are points above, by template, and which places the first free point has.
+/// For each: points in the row itself, in the row above and two above, and how far the last two reach to the right.
+priv const SHAPES: [(u64, u64, u64, u64, u64); 4] = [(4, 7, 5, 3, 2), (3, 6, 4, 3, 2), (2, 5, 3, 2, 1), (4, 6, 0, 2, 0)]
+/// The free points: bit in the context and usual place.
+priv const FREE_POINTS: [[(u64, i64, i64); 4]; 4] = [
+    [(4, 3, -1), (10, -3, -1), (11, 2, -2), (15, -2, -2)],
+    [(3, 3, -1), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+    [(2, 2, -1), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+    [(4, 2, -1), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+]
+/// The context that tells whether a row is the same as the one above.
+priv const SAME_ROW: [u64; 4] = [0x9B25, 0x0795, 0x00E5, 0x0195]
+
+/// A picture point by point, each guessed from its neighbours above and to the left.
+priv fn plain_region(mut d: Arith, mut cx: Vec<u8>, w: u64, h: u64, shape: u64, same: bool, free: [i64], skip: Option<Bitmap>, mut left: u64) -> Bitmap fails { NoPicture } {
+    let out = blank_bitmap(w, h, 0, mut left)?
+    spend(mut left, 3 * w * h)?
+    let (n0, n1, n2, r1, r2) = SHAPES[shape]
+    let (m0, m1, m2) = ((1u64 << n0) - 1, (1u64 << n1) - 1, (1u64 << n2) - 1)
+    // Free points that are not at their usual places.
+    let moved_points: Vec<(u64, i64, i64)> = []
+    let keep: u64 = 0xFFFF
+    for k in 0..(if shape == 0 { 4u64 } else { 1 }) {
+        let (bit, x, y) = FREE_POINTS[shape][k]
+        if free[2 * k] != x || free[2 * k + 1] != y { moved_points.push((bit, free[2 * k], free[2 * k + 1])); keep = keep & ~(1u64 << bit) }
+    }
+    let above: Vec<u8> = Vec.filled(w + 8, 0)
+    let higher: Vec<u8> = Vec.filled(w + 8, 0)
+    let like = false
+    for y in 0..h {
+        let row = y * w
+        if same {
+            if arith_bit(mut d, mut cx, SAME_ROW[shape]) == 1 { like = !like }
+            if like {
+                if y > 0 { for x in 0..w { out.px[row + x] = out.px[row - w + x] } }
+                for x in 0..w { higher[x] = above[x] }
+                continue
+            }
+        }
+        let (a, b, c) = (0u64, 0u64, 0u64)
+        for x in 0..r1 { b = b * 2 + above[x].to_u64() }
+        for x in 0..r2 { c = c * 2 + higher[x].to_u64() }
+        for x in 0..w {
+            b = (b * 2 + above[x + r1].to_u64()) & m1
+            c = (c * 2 + higher[x + r2].to_u64()) & m2
+            let i = c << (n0 + n1) | b << n0 | a
+            if !moved_points.is_empty() {
+                i = i & keep
+                for (bit, dx, dy) in moved_points { i = i | bit_at(out, x.to_i64() + dx, y.to_i64() + dy).to_u64() << bit }
+            }
+            let v: u32 = if skip is .Some(s) && s.px[row + x] == 1 { 0 } else { arith_bit(mut d, mut cx, i) }
+            if v == 1 { out.px[row + x] = 1 }
+            a = (a * 2 + v.to_u64()) & m0
+        }
+        for x in 0..w { higher[x] = above[x]; above[x] = out.px[row + x] }
+    }
+    move out
+}
+
+/// A picture told by how it differs from another one, which lies at `dx`, `dy`.
+priv fn refined(mut d: Arith, mut cx: Vec<u8>, w: u64, h: u64, small: bool, r: Bitmap, dx: i64, dy: i64, same: bool, free: [i64], mut left: u64) -> Bitmap fails { NoPicture } {
+    let out = blank_bitmap(w, h, 0, mut left)?
+    spend(mut left, 6 * w * h)?
+    let like = false
+    for j in 0..h {
+        if same && arith_bit(mut d, mut cx, if small { 0x80 } else { 0x100 }) == 1 { like = !like }
+        let y = j.to_i64()
+        for i in 0..w {
+            let x = i.to_i64()
+            let (p, q) = (x - dx, y - dy)
+            if like {
+                let v = bit_at(r, p, q)
+                let all = true
+                for (a, b) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] { all = all && bit_at(r, p + a, q + b) == v }
+                if all { out.px[j * w + i] = v.to_u8(); continue }
+            }
+            let c = bit_at(out, x - 1, y) | bit_at(out, x + 1, y - 1) << 1 | bit_at(out, x, y - 1) << 2
+            c = c | if small {
+                bit_at(out, x - 1, y - 1) << 3 | bit_at(r, p + 1, q + 1) << 4 | bit_at(r, p, q + 1) << 5 | bit_at(r, p + 1, q) << 6 | bit_at(r, p, q) << 7 | bit_at(r, p - 1, q) << 8 | bit_at(r, p, q - 1) << 9
+            } else {
+                bit_at(out, x + free[0], y + free[1]) << 3 | bit_at(r, p + 1, q + 1) << 4 | bit_at(r, p, q + 1) << 5 | bit_at(r, p - 1, q + 1) << 6 | bit_at(r, p + 1, q) << 7 | bit_at(r, p, q) << 8
+                    | bit_at(r, p - 1, q) << 9 | bit_at(r, p + 1, q - 1) << 10 | bit_at(r, p, q - 1) << 11 | bit_at(r, p + free[2], q + free[3]) << 12
+            }
+            out.px[j * w + i] = arith_bit(mut d, mut cx, c.to_u64()).to_u8()
+        }
+    }
+    move out
+}
+
+/// Where the numbers of a dictionary or a text come from: codes of prefixes, or the arithmetic decoder with
+/// one set of contexts for each kind of number.
+priv struct Coder { huff: bool, d: Arith, b: Bits, nums: Vec<Vec<u8>>, ids: Vec<u8>, points: Vec<u8>, fine: Vec<u8> }
+
+priv const N_STRIP: u64 = 0
+priv const N_FIRST: u64 = 1
+priv const N_NEXT: u64 = 2
+priv const N_DOWN: u64 = 3
+priv const N_REFINED: u64 = 4
+priv const N_WIDER: u64 = 5
+priv const N_HIGHER: u64 = 6
+priv const N_RIGHT: u64 = 7
+priv const N_LOWER: u64 = 8
+priv const N_CLASS: u64 = 9
+priv const N_WIDTH: u64 = 10
+priv const N_COUNT: u64 = 11
+priv const N_EXPORT: u64 = 12
+
+priv fn new_coder(data: [u8], huff: bool, id_bits: u64) -> Coder {
+    let nums: Vec<Vec<u8>> = []
+    for _ in 0..13 { nums.push(Vec.filled(512, 0)) }
+    Coder { huff, d: new_arith(if huff { data[..0] } else { data }), b: Bits { data: if huff { data.to_vec() } else { [] }, at: 0 }, nums, ids: Vec.filled(1u64 << (id_bits + 1), 0), points: Vec.filled(65536, 0), fine: Vec.filled(8192, 0) }
+}
+
+priv fn number_of(mut c: Coder, kind: u64, h: Huff) -> Option<i64> fails { NoPicture } {
+    if c.huff { huff_number(mut c.b, h)? } else { arith_number(mut c.d, mut c.nums[kind]) }
+}
+
+/// The same where the end of a row makes no sense.
+priv fn sure_number(mut c: Coder, kind: u64, h: Huff) -> i64 fails { NoPicture } {
+    let .Some(v) = number_of(mut c, kind, h)? else { fail damaged("a number is missing") }
+    if v > 0x7FFF_FFFF || v < -0x7FFF_FFFF { fail damaged("a number too large") }
+    v
+}
+
+priv fn byte_edge(mut b: Bits) { b.at = (b.at + 7) / 8 * 8 }
+
+/// The bytes from where the bits stand now.
+priv fn rest_of(b: Bits) -> [u8] { b.data.view_of()[std.num.min(b.data.len(), b.at / 8)..] }
+
+priv struct TextPlan {
+    w: u64, h: u64, paper: u8, how: u64, count: u64,
+    /// Rows of a strip, as a power of two, and how many bits the number of a letter has.
+    strip: u64, id_bits: u64,
+    /// 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+    corner: u64, turned: bool, gap: i64,
+    refine: bool, small: bool, free: Vec<i64>,
+    ids: Huff, first: Huff, next: Huff, down: Huff, wider: Huff, higher: Huff, right: Huff, lower: Huff, size: Huff,
+}
+
+priv fn no_huff() -> Huff { Huff { lines: [], first: [], from: [] } }
+
+priv fn text_region(mut c: Coder, p: TextPlan, letters: [Bitmap], mut left: u64) -> Bitmap fails { NoPicture } {
+    let out = blank_bitmap(p.w, p.h, p.paper, mut left)?
+    let step = (1u64 << p.strip).to_i64()
+    let strip = 0 - sure_number(mut c, N_STRIP, p.down)? * step
+    let (start, done) = (0i64, 0u64)
+    while done < p.count {
+        strip += sure_number(mut c, N_STRIP, p.down)? * step
+        start += sure_number(mut c, N_FIRST, p.first)?
+        let (s, first) = (start, true)
+        while true {
+            if !first {
+                let .Some(v) = number_of(mut c, N_NEXT, p.next)? else { break }
+                s += v + p.gap
+            }
+            if done >= p.count { break }
+            first = false
+            spend(mut left, 30)?
+            let t = strip
+            if p.strip > 0 { t += if c.huff { take_bits(mut c.b, p.strip)?.to_i64() } else { sure_number(mut c, N_DOWN, p.ids)? } }
+            let id = letter_id(mut c, p)?
+            if id >= letters.len() { fail damaged("a letter that does not exist") }
+            let fine = p.refine && (if c.huff { take_bits(mut c.b, 1)? == 1 } else { sure_number(mut c, N_REFINED, p.ids)? == 1 })
+            let g: Option<Bitmap> = .None
+            if fine {
+                let old = letters[id]
+                let (dw, dh) = (sure_number(mut c, N_WIDER, p.wider)?, sure_number(mut c, N_HIGHER, p.higher)?)
+                let (dx, dy) = (sure_number(mut c, N_RIGHT, p.right)?, sure_number(mut c, N_LOWER, p.lower)?)
+                let (w, h) = (old.w.to_i64() + dw, old.h.to_i64() + dh)
+                if w < 0 || h < 0 { fail damaged("a letter without a size") }
+                g = .Some(refine_letter(mut c, w.to_u64(), h.to_u64(), p, old, (dw >> 1) + dx, (dh >> 1) + dy, mut left)?)
+            }
+            let (w, h) = if g is .Some(x) { (x.w.to_i64(), x.h.to_i64()) } else { (letters[id].w.to_i64(), letters[id].h.to_i64()) }
+            let far = if p.turned { h - 1 } else { w - 1 }
+            // The corner that is given lies at the far end of the letter.
+            let late = if p.turned { p.corner == 0 || p.corner == 2 } else { p.corner >= 2 }
+            if late { s += far }
+            let (x, y) = if p.turned { (t, s) } else { (s, t) }
+            if p.corner >= 2 { x -= w - 1 }
+            if p.corner == 0 || p.corner == 2 { y -= h - 1 }
+            if g is .Some(b) { lay_bitmap(mut out, b, x, y, p.how, mut left)? } else { lay_bitmap(mut out, letters[id], x, y, p.how, mut left)? }
+            if !late { s += far }
+            if s > 0x7FFF_FFFF || s < -0x7FFF_FFFF { fail damaged("a letter far outside") }
+            done += 1
+        }
+    }
+    move out
+}
+
+priv fn letter_id(mut c: Coder, p: TextPlan) -> u64 fails { NoPicture } {
+    if c.huff {
+        if p.ids.lines.is_empty() { return take_bits(mut c.b, p.id_bits)? }
+        return p.ids.lines[huff_line(mut c.b, p.ids)?].low.to_u64()
+    }
+    let past: u64 = 1
+    for _ in 0..p.id_bits { past = past * 2 + arith_bit(mut c.d, mut c.ids, past).to_u64() }
+    past - (1u64 << p.id_bits)
+}
+
+priv fn refine_letter(mut c: Coder, w: u64, h: u64, p: TextPlan, old: Bitmap, dx: i64, dy: i64, mut left: u64) -> Bitmap fails { NoPicture } {
+    if !c.huff { return refined(mut c.d, mut c.fine, w, h, p.small, old, dx, dy, false, p.free, mut left)? }
+    // Among codes of prefixes, such a letter is a piece of its own.
+    let size = sure_number(mut c, 0, p.size)?.to_u64()
+    byte_edge(mut c.b)
+    let d = new_arith(rest_of(c.b))
+    let out = refined(mut d, mut c.fine, w, h, p.small, old, dx, dy, false, p.free, mut left)?
+    c.b.at += 8 * size
+    move out
+}
+
+/// The letters of a text, for all segments that refer to them.
+priv struct Letters { list: Vec<Bitmap>, points: Vec<u8>, fine: Vec<u8> }
+
+/// How many bits it takes to number `n` things.
+priv fn bits_for(n: u64) -> u64 {
+    let k: u64 = 0
+    while 1u64 << k < n { k += 1 }
+    k
+}
+
+priv struct Bytes2 { d: Vec<u8>, at: u64 }
+
+priv fn big_number(mut r: Bytes2, n: u64) -> u64 fails { NoPicture } {
+    if r.at + n > r.d.len() { fail damaged("it ends too early") }
+    let v: u64 = 0
+    for k in 0..n { v = v * 256 + r.d[r.at + k].to_u64() }
+    r.at += n
+    v
+}
+
+priv fn free_places(mut r: Bytes2, n: u64) -> Vec<i64> fails { NoPicture } {
+    let out: Vec<i64> = []
+    for _ in 0..2 * n { let v = big_number(mut r, 1)?.to_i64(); out.push(if v > 127 { v - 256 } else { v }) }
+    out
+}
+
+/// The table with this choice, or the next one that the file brings itself.
+priv fn chosen(n: u64, own: [Huff], mut used: u64) -> Huff fails { NoPicture } {
+    if n > 0 { return standard(n) }
+    if used >= own.len() { fail damaged("a table is missing") }
+    used += 1
+    own[used - 1].clone()
+}
+
+priv fn dictionary_of(data: [u8], old: [Bitmap], before: Option<Letters>, own: [Huff], mut left: u64) -> Letters fails { NoPicture } {
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    let flags = big_number(mut r, 2)?
+    let (huff, joint) = (flags & 1 == 1, flags >> 1 & 1 == 1)
+    let shape = flags >> 10 & 3
+    let small = flags >> 12 & 1 == 1
+    let free: Vec<i64> = if huff { [] } else { free_places(mut r, if shape == 0 { 4 } else { 1 })? }
+    let fine_free: Vec<i64> = if joint && !small { free_places(mut r, 2)? } else { [0, 0, 0, 0] }
+    let (shown, new) = (big_number(mut r, 4)?, big_number(mut r, 4)?)
+    let all = old.len() + new
+    if new > 1_000_000 || shown > all { fail damaged("more letters than there can be") }
+    let used: u64 = 0
+    let (class, width) = if huff { (chosen([4u64, 5, 0, 0][flags >> 2 & 3], own, mut used)?, chosen([2u64, 3, 0, 0][flags >> 4 & 3], own, mut used)?) } else { (no_huff(), no_huff()) }
+    let (size, count) = if huff { (chosen(1 - (flags >> 6 & 1), own, mut used)?, chosen(1 - (flags >> 7 & 1), own, mut used)?) } else { (no_huff(), no_huff()) }
+    let id_bits = if huff { std.num.max(1, bits_for(all)) } else { bits_for(all) }
+    let c = new_coder(r.d.view_of()[r.at..], huff, id_bits)
+    if flags >> 8 & 1 == 1 && before is .Some(b) { c.points = b.points.clone(); c.fine = b.fine.clone() }
+    let plan = TextPlan {
+        w: 0, h: 0, paper: 0, how: 0, count: 0, strip: 0, id_bits, corner: 1, turned: false, gap: 0, refine: true, small, free: fine_free.clone(), ids: no_huff(),
+        first: if huff { standard(6) } else { no_huff() }, next: if huff { standard(8) } else { no_huff() }, down: if huff { standard(11) } else { no_huff() },
+        wider: if huff { standard(15) } else { no_huff() }, higher: if huff { standard(15) } else { no_huff() }, right: if huff { standard(15) } else { no_huff() },
+        lower: if huff { standard(15) } else { no_huff() }, size: if huff { standard(1) } else { no_huff() },
+    }
+    let list: Vec<Bitmap> = []
+    for b in old { spend(mut left, b.w * b.h / 8)?; list.push(b.clone()) }
+    let high: i64 = 0
+    while list.len() < all {
+        high += sure_number(mut c, N_CLASS, class)?
+        if high < 0 || high > 100_000 { fail damaged("a letter without a size") }
+        let (wide, total) = (0i64, 0u64)
+        let widths: Vec<u64> = []
+        while true {
+            let .Some(v) = number_of(mut c, N_WIDTH, width)? else { break }
+            if list.len() + widths.len() >= all { break }
+            wide += v
+            if wide < 0 || wide > 100_000 { fail damaged("a letter without a size") }
+            let (w, h) = (wide.to_u64(), high.to_u64())
+            total += w
+            if !joint {
+                if huff { widths.push(w); spend(mut left, 16)? } else { list.push(plain_region(mut c.d, mut c.points, w, h, shape, false, free, .None, mut left)?) }
+                continue
+            }
+            let parts = sure_number(mut c, N_COUNT, count)?
+            if parts == 1 {
+                let id = letter_id(mut c, plan)?
+                let (dx, dy) = (sure_number(mut c, N_RIGHT, plan.right)?, sure_number(mut c, N_LOWER, plan.lower)?)
+                if id >= list.len() { fail damaged("a letter that does not exist") }
+                let g = refine_letter(mut c, w, h, plan, list[id], dx, dy, mut left)?
+                list.push(move g)
+            } else {
+                if parts < 0 || parts > 1_000_000 { fail damaged("a letter of too many parts") }
+                plan.w = w
+                plan.h = h
+                plan.count = parts.to_u64()
+                let g = text_region(mut c, plan, list, mut left)?
+                list.push(move g)
+            }
+        }
+        if huff && !joint {
+            // All letters of one height stand side by side in one picture.
+            let n = sure_number(mut c, 0, size)?.to_u64()
+            byte_edge(mut c.b)
+            let row = blank_bitmap(total, high.to_u64(), 0, mut left)?
+            if n == 0 {
+                for y in 0..row.h { for x in 0..row.w { row.px[y * row.w + x] = take_bits(mut c.b, 1)?.to_u8() }; byte_edge(mut c.b) }
+            } else {
+                let rest = rest_of(c.b)
+                if total > 0 && high > 0 { row = fax_bitmap(rest[..std.num.min(rest.len(), n)], total, high.to_u64(), mut left)?.0 }
+                c.b.at += 8 * n
+            }
+            let from: u64 = 0
+            for w in widths {
+                let g = blank_bitmap(w, row.h, 0, mut left)?
+                for y in 0..row.h { for x in 0..w { g.px[y * w + x] = row.px[y * row.w + from + x] } }
+                from += w
+                list.push(move g)
+            }
+        }
+    }
+    // Runs of letters that are kept to itself and that others may use take turns.
+    let out: Vec<Bitmap> = []
+    let (at, open, idle) = (0u64, false, 0u64)
+    let runs = if huff { standard(1) } else { no_huff() }
+    while at < all {
+        let n = sure_number(mut c, N_EXPORT, runs)?
+        if n < 0 || at + n.to_u64() > all { fail damaged("more letters than there are") }
+        idle = if n == 0 { idle + 1 } else { 0 }
+        if idle > 4 { fail damaged("runs without an end") }
+        if open { for k in at..at + n.to_u64() { spend(mut left, list[k].w * list[k].h / 8 + 1)?; out.push(list[k].clone()) } }
+        at += n.to_u64()
+        open = !open
+    }
+    Letters { list: out, points: c.points.clone(), fine: c.fine.clone() }
+}
+
+/// A picture in the fax code of Group 4, and how many bytes it took.
+priv fn fax_bitmap(data: [u8], w: u64, h: u64, mut left: u64) -> (Bitmap, u64) fails { NoPicture } {
+    spend(mut left, 2 * w * h)?
+    let b = Bits { data: data.to_vec(), at: 0 }
+    let .Some(o) = read_fax_bits(mut b, Fax { w, h, k: -1 }) else { fail damaged("its fax code") }
+    if peek_bits(b, 24) == 0x001001 { b.at += 24 }
+    let g = Bitmap { w, h, px: o.g.px }
+    for i in 0..g.px.len() { g.px[i] = if g.px[i] == 0 { 1 } else { 0 } }
+    (move g, (b.at + 7) / 8)
+}
+
+priv fn text_of_segment(data: [u8], w: u64, h: u64, letters: [Bitmap], own: [Huff], mut left: u64) -> Bitmap fails { NoPicture } {
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    let flags = big_number(mut r, 2)?
+    let (huff, refine, small) = (flags & 1 == 1, flags >> 1 & 1 == 1, flags >> 15 & 1 == 1)
+    let more = if huff { big_number(mut r, 2)? } else { 0 }
+    let free: Vec<i64> = if refine && !small { free_places(mut r, 2)? } else { [0, 0, 0, 0] }
+    let count = big_number(mut r, 4)?
+    let gap = (flags >> 10 & 31).to_i64()
+    if gap > 15 { gap -= 32 }
+    let id_bits = bits_for(letters.len())
+    let used: u64 = 0
+    let c = new_coder(r.d.view_of()[r.at..], huff, id_bits)
+    let one = [14u64, 15, 0, 0]
+    let p = TextPlan {
+        w, h, paper: (flags >> 9 & 1).to_u8(), how: flags >> 7 & 3, count, strip: flags >> 2 & 3, id_bits, corner: flags >> 4 & 3, turned: flags >> 6 & 1 == 1, gap, refine, small, free,
+        ids: no_huff(), first: no_huff(), next: no_huff(), down: no_huff(), wider: no_huff(), higher: no_huff(), right: no_huff(), lower: no_huff(), size: no_huff(),
+    }
+    if huff {
+        p.first = chosen([6u64, 7, 0, 0][more & 3], own, mut used)?
+        p.next = chosen([8u64, 9, 10, 0][more >> 2 & 3], own, mut used)?
+        p.down = chosen([11u64, 12, 13, 0][more >> 4 & 3], own, mut used)?
+        p.wider = chosen(one[more >> 6 & 3], own, mut used)?
+        p.higher = chosen(one[more >> 8 & 3], own, mut used)?
+        p.right = chosen(one[more >> 10 & 3], own, mut used)?
+        p.lower = chosen(one[more >> 12 & 3], own, mut used)?
+        p.size = chosen(1 - (more >> 14 & 1), own, mut used)?
+        p.ids = id_codes(mut c.b, letters.len())?
+    }
+    text_region(mut c, p, letters, mut left)?
+}
+
+/// The codes for the numbers of the letters, whose lengths are packed themselves.
+priv fn id_codes(mut b: Bits, n: u64) -> Huff fails { NoPicture } {
+    let lens: Vec<HuffLine> = []
+    for i in 0..35 { lens.push(HuffLine { len: take_bits(mut b, 4)?, bits: 0, low: i.to_i64(), kind: 0 }) }
+    let runs = huff_of(lens)
+    let out: Vec<HuffLine> = []
+    while out.len() < n {
+        let v = runs.lines[huff_line(mut b, runs)?].low
+        let (len, times) = if v < 32 { (v.to_u64(), 1u64) }
+            else if v == 32 { if out.is_empty() { fail damaged("a code without a length") }; (out[out.len() - 1].len, take_bits(mut b, 2)? + 3) }
+            else if v == 33 { (0u64, take_bits(mut b, 3)? + 3) } else { (0u64, take_bits(mut b, 7)? + 11) }
+        for _ in 0..times { if out.len() < n { out.push(HuffLine { len, bits: 0, low: out.len().to_i64(), kind: 0 }) } }
+    }
+    byte_edge(mut b)
+    huff_of(out)
+}
+
+/// A table of codes that the file brings itself.
+priv fn own_table(data: [u8]) -> Huff fails { NoPicture } {
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    let flags = big_number(mut r, 1)?
+    let (low, high) = (signed32(big_number(mut r, 4)?), signed32(big_number(mut r, 4)?))
+    let (a, z) = ((flags >> 1 & 7) + 1, (flags >> 4 & 7) + 1)
+    let b = Bits { data: r.d.view_of()[r.at..].to_vec(), at: 0 }
+    let out: Vec<HuffLine> = []
+    let at = low
+    while at < high {
+        if out.len() > 100_000 { fail damaged("a table too long") }
+        let (len, bits) = (take_bits(mut b, a)?, take_bits(mut b, z)?)
+        if bits > 32 { fail damaged("a table that makes no sense") }
+        out.push(HuffLine { len, bits, low: at, kind: 0 })
+        at += (1u64 << bits).to_i64()
+    }
+    out.push(HuffLine { len: take_bits(mut b, a)?, bits: 32, low: low - 1, kind: 1 })
+    out.push(HuffLine { len: take_bits(mut b, a)?, bits: 32, low: high, kind: 0 })
+    if flags & 1 == 1 { out.push(HuffLine { len: take_bits(mut b, a)?, bits: 0, low: 0, kind: 2 }) }
+    huff_of(out)
+}
+
+priv fn signed32(v: u64) -> i64 { if v > 0x7FFF_FFFF { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() } }
+
+/// The free points of a pattern or of a layer of greys.
+priv fn grey_free(shape: u64, x: i64, y: i64) -> Vec<i64> { [x, y, -3, -1, 2, -2, -2, -2] }
+
+/// The small pictures that make up greys.
+priv fn patterns_of(data: [u8], mut left: u64) -> Vec<Bitmap> fails { NoPicture } {
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    let flags = big_number(mut r, 1)?
+    let (w, h, n) = (big_number(mut r, 1)?, big_number(mut r, 1)?, big_number(mut r, 4)? + 1)
+    if w == 0 || h == 0 || n > 65_536 { fail damaged("patterns without a size") }
+    let shape = flags >> 1 & 3
+    let rest = r.d.view_of()[r.at..]
+    let all = if flags & 1 == 1 { fax_bitmap(rest, w * n, h, mut left)?.0 } else {
+        let d = new_arith(rest)
+        let cx: Vec<u8> = Vec.filled(65536, 0)
+        plain_region(mut d, mut cx, w * n, h, shape, false, grey_free(shape, 0 - w.to_i64(), 0), .None, mut left)?
+    }
+    let out: Vec<Bitmap> = []
+    for k in 0..n {
+        let g = blank_bitmap(w, h, 0, mut left)?
+        for y in 0..h { for x in 0..w { g.px[y * w + x] = all.px[y * all.w + k * w + x] } }
+        out.push(move g)
+    }
+    out
+}
+
+/// Greys as a grid of patterns.
+priv fn halftone(data: [u8], w: u64, h: u64, patterns: [Bitmap], mut left: u64) -> Bitmap fails { NoPicture } {
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    let flags = big_number(mut r, 1)?
+    let (gw, gh) = (big_number(mut r, 4)?, big_number(mut r, 4)?)
+    let (x0, y0) = (signed32(big_number(mut r, 4)?), signed32(big_number(mut r, 4)?))
+    let (rx, ry) = (big_number(mut r, 2)?.to_i64(), big_number(mut r, 2)?.to_i64())
+    if patterns.is_empty() || gw > 100_000 || gh > 100_000 { fail damaged("greys without patterns") }
+    let out = blank_bitmap(w, h, (flags >> 7 & 1).to_u8(), mut left)?
+    let (pw, ph) = (patterns[0].w.to_i64(), patterns[0].h.to_i64())
+    let place = Bitmap { w: gw, h: gh, px: [] }
+    let skip: Option<Bitmap> = .None
+    if flags >> 3 & 1 == 1 {
+        let s = blank_bitmap(gw, gh, 0, mut left)?
+        for m in 0..gh { for n in 0..gw {
+            let (x, y) = ((x0 + m.to_i64() * ry + n.to_i64() * rx) >> 8, (y0 + m.to_i64() * rx - n.to_i64() * ry) >> 8)
+            if x + pw <= 0 || x >= w.to_i64() || y + ph <= 0 || y >= h.to_i64() { s.px[m * gw + n] = 1 }
+        } }
+        skip = .Some(move s)
+    }
+    let shape = flags >> 1 & 3
+    let bits = bits_for(patterns.len())
+    let rest = r.d.view_of()[r.at..].to_vec()
+    let d = new_arith(rest)
+    let cx: Vec<u8> = Vec.filled(65536, 0)
+    spend(mut left, 4 * gw * gh)?
+    if gw * gh > MOST_POINTS { fail damaged("a grid too large") }
+    let grey: Vec<u32> = Vec.filled(gw * gh, 0)
+    let at: u64 = 0
+    for _ in 0..bits {
+        let g = if flags & 1 == 1 {
+            let (g, n) = fax_bitmap(rest.view_of()[std.num.min(at, rest.len())..], gw, gh, mut left)?
+            at += n
+            move g
+        } else { plain_region(mut d, mut cx, gw, gh, shape, false, grey_free(shape, if shape <= 1 { 3 } else { 2 }, -1), skip, mut left)? }
+        // Neighbouring greys differ in one bit only.
+        for i in 0..grey.len() { grey[i] = grey[i] * 2 + (g.px[i].to_u32() ^ (grey[i] & 1)) }
+    }
+    for m in 0..place.h { for n in 0..place.w {
+        let (x, y) = ((x0 + m.to_i64() * ry + n.to_i64() * rx) >> 8, (y0 + m.to_i64() * rx - n.to_i64() * ry) >> 8)
+        let k = std.num.min(patterns.len() - 1, grey[m * gw + n].to_u64())
+        lay_bitmap(mut out, patterns[k], x, y, flags >> 4 & 7, mut left)?
+    } }
+    move out
+}
+
+/// What a segment left behind for others.
+priv enum Left { Nothing, Letters(Letters), Patterns(Vec<Bitmap>), Table(Huff), Picture(Bitmap) }
+
+priv struct Segment { number: u64, kind: u64, refers: Vec<u64>, page: u64, from: u64, len: u64, left: Left }
+
+priv const NO_LENGTH: u64 = 0xFFFF_FFFF
+
+priv fn segment_head(mut r: Bytes2) -> Segment fails { NoPicture } {
+    let number = big_number(mut r, 4)?
+    let flags = big_number(mut r, 1)?
+    let count = big_number(mut r, 1)? >> 5
+    if count == 7 {
+        r.at -= 1
+        count = big_number(mut r, 4)? & 0x1FFF_FFFF
+        r.at += (count + 8) / 8
+    }
+    if count > 100_000 { fail damaged("a segment that refers to too many") }
+    let size: u64 = if number <= 256 { 1 } else if number <= 65_536 { 2 } else { 4 }
+    let refers: Vec<u64> = []
+    for _ in 0..count { refers.push(big_number(mut r, size)?) }
+    let page = big_number(mut r, if flags >> 6 & 1 == 1 { 4 } else { 1 })?
+    Segment { number, kind: flags & 63, refers, page, from: 0, len: big_number(mut r, 4)?, left: .Nothing }
+}
+
+/// The first page of a picture in JBIG2: `shared` is what a PDF keeps apart for all of its pages.
+/// Points of ink become 0, paper 255. `h` is the height that the page should have, 0 if not known.
+pub fn read_jbig2(shared: [u8], data: [u8], h: u64) -> Opened fails { NoPicture } {
+    let segments: Vec<Segment> = []
+    let whole = true
+    let page: Option<Bitmap> = .None
+    let left: u64 = 40 * MOST_POINTS
+    let (how, grows) = (0u64, false)
+    for part in [shared.to_vec(), data.to_vec()] {
+        let r = Bytes2 { d: part.clone(), at: 0 }
+        let apart = false
+        if r.d.len() > 13 && std.bytes.starts_with(r.d, b"\x97JB2\r\n\x1a\n") { apart = r.d[8] & 1 == 0; r.at = if r.d[8] & 2 == 0 { 13 } else { 9 } }
+        let first = segments.len()
+        let stop = false
+        while !stop && r.at + 11 <= r.d.len() {
+            let head = try segment_head(mut r)
+            match move head {
+                .Err(_) => { whole = false; break },
+                .Ok(x) => {
+                    x.from = r.at
+                    if x.len == NO_LENGTH { x.len = length_of(r.d.view_of()[std.num.min(r.at, r.d.len())..]) }
+                    if !apart { r.at += x.len }
+                    stop = x.kind == 51
+                    segments.push(move x)
+                },
+            }
+        }
+        if apart { for i in first..segments.len() { segments[i].from = r.at; r.at += segments[i].len } }
+        for i in first..segments.len() {
+            if page is .Some(_) && segments[i].kind == 49 { break }
+            let (from, to) = (segments[i].from, segments[i].from + segments[i].len)
+            if from >= r.d.len() && segments[i].len > 0 { whole = false; break }
+            if to > r.d.len() { whole = false; to = r.d.len() }
+            let done = try run_segment(mut segments, i, r.d.view_of()[from..to], mut page, mut how, mut grows, h, mut left)
+            if done is .Err(_) { whole = false }
+        }
+    }
+    let .Some(p) = move page else { fail damaged("it has no page") }
+    let g = Gray { w: p.w, h: p.h, px: p.px }
+    for i in 0..g.px.len() { g.px[i] = if g.px[i] == 0 { 255 } else { 0 } }
+    Opened { g, whole }
+}
+
+/// The length of a region that does not say how long it is: a mark and the number of its rows end it.
+priv fn length_of(d: [u8]) -> u64 {
+    if d.len() < 18 { return d.len() }
+    let (a, b): (u8, u8) = if d[17] & 1 == 1 { (0, 0) } else { (0xFF, 0xAC) }
+    for i in 18..d.len() - 1 { if d[i] == a && d[i + 1] == b { return std.num.min(d.len(), i + 6) } }
+    d.len()
+}
+
+priv fn run_segment(mut all: Vec<Segment>, i: u64, data: [u8], mut page: Option<Bitmap>, mut how: u64, mut grows: bool, tall: u64, mut left: u64) fails { NoPicture } {
+    let kind = all[i].kind
+    let r = Bytes2 { d: data.to_vec(), at: 0 }
+    if kind == 48 {
+        if page is .Some(_) { return }
+        let (w, h) = (big_number(mut r, 4)?, big_number(mut r, 4)?)
+        r.at += 8
+        let flags = big_number(mut r, 1)?
+        how = flags >> 3 & 3
+        grows = h == NO_LENGTH
+        page = .Some(blank_bitmap(w, if grows { tall } else { h }, (flags >> 2 & 1).to_u8(), mut left)?)
+        return
+    }
+    if kind == 50 {
+        if grows {
+            let .Some(p) = page.take() else { return }
+            let done = try taller(mut p, big_number(mut r, 4)? + 1, mut left)
+            page = .Some(move p)
+            done?
+        }
+        return
+    }
+    let letters: Vec<Bitmap> = []
+    let patterns: Vec<Bitmap> = []
+    let tables: Vec<Huff> = []
+    let last: Option<Letters> = .None
+    let base: Option<Bitmap> = .None
+    for n in all[i].refers {
+        for k in 0..i {
+            if all[k].number != n { continue }
+            match all[k].left {
+                .Letters(x) => { for b in x.list { spend(mut left, b.w * b.h / 8 + 1)?; letters.push(b.clone()) }; last = .Some(x.clone()) },
+                .Patterns(x) => { patterns = x.clone() },
+                .Table(x) => tables.push(x.clone()),
+                .Picture(x) => { base = .Some(x.clone()) },
+                .Nothing => {},
+            }
+        }
+    }
+    if kind == 0 { all[i].left = .Letters(dictionary_of(data, letters, last, tables, mut left)?); return }
+    if kind == 16 { all[i].left = .Patterns(patterns_of(data, mut left)?); return }
+    if kind == 53 { all[i].left = .Table(own_table(data)?); return }
+    if kind != 4 && kind != 6 && kind != 7 && kind != 20 && kind != 22 && kind != 23 && kind != 36 && kind != 38 && kind != 39 && kind != 40 && kind != 42 && kind != 43 { return }
+
+    // All others are parts of the page.
+    let (w, h) = (big_number(mut r, 4)?, big_number(mut r, 4)?)
+    let (x, y) = (signed32(big_number(mut r, 4)?), signed32(big_number(mut r, 4)?))
+    let lay = big_number(mut r, 1)? & 7
+    let g = if kind < 8 { text_of_segment(data[r.at..], w, h, letters, tables, mut left)? }
+        else if kind < 24 { halftone(data[r.at..], w, h, patterns, mut left)? }
+        else if kind < 40 { region_of(mut r, w, h, mut left)? }
+        else {
+            let flags = big_number(mut r, 1)?
+            let free: Vec<i64> = if flags & 1 == 0 { free_places(mut r, 2)? } else { [0, 0, 0, 0] }
+            let d = new_arith(data[r.at..])
+            let cx: Vec<u8> = Vec.filled(8192, 0)
+            if base is .Some(b) { refined(mut d, mut cx, w, h, flags & 1 == 1, b, 0, 0, flags >> 1 & 1 == 1, free, mut left)? } else {
+                let .Some(p) = page else { fail damaged("a part before its page") }
+                // Without a picture of its own it betters what stands on the page.
+                lay = 4
+                refined(mut d, mut cx, w, h, flags & 1 == 1, p, 0 - x, 0 - y, flags >> 1 & 1 == 1, free, mut left)?
+            }
+        }
+    // The first of each three kinds only waits for others to use it.
+    if kind == 4 || kind == 20 || kind == 36 || kind == 40 { all[i].left = .Picture(move g); return }
+    let .Some(p) = page.take() else { return }
+    let done = try { if grows && y >= 0 { taller(mut p, y.to_u64() + g.h, mut left)? }; lay_bitmap(mut p, g, x, y, lay, mut left)? }
+    page = .Some(move p)
+    done?
+}
+
+priv fn region_of(mut r: Bytes2, w: u64, h: u64, mut left: u64) -> Bitmap fails { NoPicture } {
+    let flags = big_number(mut r, 1)?
+    let shape = flags >> 1 & 3
+    if flags & 1 == 1 { return fax_bitmap(r.d.view_of()[r.at..], w, h, mut left)?.0 }
+    let free = free_places(mut r, if shape == 0 { 4 } else { 1 })?
+    let d = new_arith(r.d.view_of()[r.at..])
+    let cx: Vec<u8> = Vec.filled(65536, 0)
+    plain_region(mut d, mut cx, w, h, shape, flags >> 3 & 1 == 1, free, .None, mut left)?
+}
+
+priv fn taller(mut p: Bitmap, h: u64, mut left: u64) fails { NoPicture } {
+    if h <= p.h { return }
+    if h * p.w > MOST_POINTS { fail damaged("a picture too large") }
+    spend(mut left, (h - p.h) * p.w)?
+    p.px.resize_u8(h * p.w, 0)
+    p.h = h
+}

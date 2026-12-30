@@ -29,6 +29,7 @@ Total | 65 | 8,135.50
 
 test "a letter that lies askew, in black and white" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.png")?; assert t == LETTER } }
 test "the same letter turned by a quarter" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("turned.png")?; assert t == LETTER } }
+test "the same letter packed with JBIG2" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.jb2")?; assert t == LETTER } }
 test "a table with rules" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("table.png")?; assert t == TABLE } }
 test "a photo of the table, dark at one side" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("photo.jpg")?.replace("[?]", ""); assert t == TABLE } }
 
@@ -72,6 +73,16 @@ priv fn refused(d: [u8]) -> bool { try { let _ = ocr.open_picture(d, 0)?; false 
 test "what is no picture is refused" {
     let empty: Vec<u8> = []
     assert refused(empty) && refused(std.bytes.of_str("hello, I am no picture")) && refused(std.bytes.of_str("II*"))
+}
+
+test "letters too faint for a person are left out" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let r = ocr.Reader.built_in([.English])?
+        let o = ocr.open_picture(std.sys.Fs.read("samples/letter.png")?, 0)?
+        for i in 0..o.g.px.len() { o.g.px[i] = 255 - (255 - o.g.px[i]) / 10 }
+        let t = ocr.page_text(read_page_of(r, move o), false)
+        assert t == ""
+    }
 }
 
 test "there is no text where there is none" {

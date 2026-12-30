@@ -4,11 +4,15 @@ namespace ocr
 
 pub struct NoPicture { pub why: str }
 
+/// Room for a page of A4 with 600 points to the inch.
+priv const MOST_DECODED: u64 = 64_000_000
+
 /// How many pages a file has: more than one only for TIFF.
 pub fn count_pages(data: [u8]) -> u64 { std.num.max<u64>(1, directories(data).len()) }
 
 /// Page `n` of a file, counted from 0.
 pub fn open_picture(data: [u8], n: u64) -> Opened fails { NoPicture } {
+    if std.bytes.starts_with(data, b"\x97JB2\r\n\x1a\n") { return read_jbig2([], data, 0)? }
     let list = directories(data)
     if n > 0 && n >= list.len() { fail NoPicture { why: "no such page" } }
     if !list.is_empty() { if black_and_white(data, list[n]) is .Some(t) { return read_two_tone(data, t)? } }
@@ -18,7 +22,7 @@ pub fn open_picture(data: [u8], n: u64) -> Opened fails { NoPicture } {
         copy = data.to_vec()
         for k in 0..4 { copy[4 + k] = (list[n] >> (8 * if data[0] == 'I' { k } else { 3 - k }) & 255).to_u8() }
     }
-    let p = try { image.decode(if n > 0 { copy.view_of() } else { data }, image.Caps.default())? } catch {
+    let p = try { image.decode(if n > 0 { copy.view_of() } else { data }, image.Caps { max_pixels: MOST_DECODED })? } catch {
         image.Error.PixelLimit { w, h } => fail NoPicture { why: "too large: $w by $h points" },
         image.Error.Unsupported => fail NoPicture { why: "no picture, or of a kind that is not supported" },
         image.Error.Malformed => fail NoPicture { why: "no picture, or a damaged one" },

@@ -71,10 +71,15 @@ pub struct Opened { pub g: Gray, pub whole: bool }
 
 /// Black runs become 0 and white ones 255. `None` if nothing could be read or the size makes no sense.
 pub fn read_fax(data: [u8], f: Fax) -> Option<Opened> {
-    let w = f.w
-    if w == 0 || w > 60_000 || f.h * w > MOST_POINTS || f.h > 100_000 { return .None }
-    let (white, black) = (run_table("$WHITE_RUNS$LONG_RUNS"), run_table("$BLACK_RUNS$LONG_RUNS"))
     let b = Bits { data: data.to_vec(), at: 0 }
+    read_fax_bits(mut b, f)
+}
+
+/// The same, and `b` stands behind the picture afterwards.
+priv fn read_fax_bits(mut b: Bits, f: Fax) -> Option<Opened> {
+    let w = f.w
+    if w == 0 || w > 10_000_000 || f.h > 100_000 || f.h * w > MOST_POINTS { return .None }
+    let (white, black) = (run_table("$WHITE_RUNS$LONG_RUNS"), run_table("$BLACK_RUNS$LONG_RUNS"))
     if f.turned { for i in 0..b.data.len() { let (v, t) = (b.data[i], 0u8); for k in 0..8u8 { if v >> k & 1 == 1 { t |= 128u8 >> k } }; b.data[i] = t } }
     let end = b.data.len() * 8
     let px: Vec<u8> = []

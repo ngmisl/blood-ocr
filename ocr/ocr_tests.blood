@@ -102,3 +102,53 @@ test "a small Group 4 picture" {
     // Cut off after the second line: the rest is white, and it says so.
     match read_fax(data[0..1], Fax { w: 8, h: 40, k: -1 }) { .None => { assert false }, .Some(o) => { assert !o.whole && o.g.px.len() == 320 } }
 }
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (high, half) = (0u8, false)
+    for c in std.bytes.of_str(s) {
+        let v = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if half { out.push(high * 16 + v) } else { high = v }
+        half = !half
+    }
+    out
+}
+
+test "the same small picture, packed with JBIG2 in two ways" {
+    let want = "................
+..##....##......
+.#..#..#..#.....
+.#..#..#..#.....
+.####..####.....
+.#..#..#..#.....
+.#..#..#..#.....
+................
+"
+    // Point by point, and with equal rows left out.
+    for s in [
+        "974a42320d0a1a0a0100000001000000003000010000001300000010000000080000000000000000010000000000012600010000002900000010000000080000000000000000000003fffdff02fefefe8e126921bb8bf6985fcc0f343fffac00000002310001000000000000000333000100000000",
+        "974a42320d0a1a0a0100000001000000003000010000001300000010000000080000000000000000010000000000012600010000002700000010000000080000000000000000000803fffdff02fefefea2459a51df4ac4ead8477fffac00000002310001000000000000000333000100000000",
+    ] {
+        let o = open_picture(from_hex(s), 0)?
+        assert o.whole
+        let got = ""
+        for y in 0..o.g.h { for x in 0..o.g.w { got.push(if o.g.px[y * o.g.w + x] == 0 { "#" } else { "." }) }; got.push("\n") }
+        assert got == want
+    }
+}
+
+test "every table of codes in JBIG2 uses all codes, and none twice" {
+    for n in 1..=15u64 {
+        let sum: u64 = 0
+        for l in table_lines(n) { assert l.len >= 1 && l.len <= 9; sum += 512 >> l.len }
+        assert "$n: $sum" == "$n: 512"
+        // From its code every line is found again.
+        let h = standard(n)
+        for i in 0..h.lines.len() {
+            let l = h.lines[i]
+            let code = (h.first[l.len] + i - h.from[l.len]) << (16 - l.len)
+            let b = Bits { data: [(code >> 8).to_u8(), (code & 255).to_u8()], at: 0 }
+            assert huff_line(mut b, h)? == i && b.at == l.len
+        }
+    }
+}
