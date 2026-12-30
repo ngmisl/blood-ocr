@@ -75,6 +75,8 @@ pub struct Rule { pub x0: f64, pub x1: f64, pub y: f64 }
 
 /// Below this, a page seems to lie on its side or upside down, and the other ways are tried.
 priv const LYING: f64 = 72.0
+/// On its side, a page falls into single letters. Some of them look right by chance.
+priv const SHORT: f64 = 5.0
 priv const SAMPLE: u64 = 6
 
 priv struct Sheet { g: Gray, ink: Ink, strips: Strips, slant: f64, pictures: Vec<Zone> }
@@ -97,17 +99,19 @@ priv fn lay_flat(move g: Gray) -> Sheet {
 
 pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     if g.w < 8 || g.h < 8 || r.models.is_empty() { return Page { pieces: [], w: g.w.to_f64(), h: g.h.to_f64(), slant: 0.0, quarters: 0, rules: [] } }
+    // The page as it came: turned the right way it may be askew by another angle.
+    let turned = Gray { w: g.w, h: g.h, px: g.px.clone() }
     let page = lay_flat(g)
-    let (first, sure) = which_model(r, page)
+    let (first, sure, long) = which_model(r, page)
     let quarters: u64 = 0
-    if sure < LYING {
-        let turned = Gray { w: page.g.w, h: page.g.h, px: page.g.px.clone() }
+    if sure < LYING || long < SHORT {
+        let best = worth(sure, long)
         for q in 1..4 {
             turned = quarter(turned)
             let other = lay_flat(Gray { w: turned.w, h: turned.h, px: turned.px.clone() })
-            let (m, s) = which_model(r, other)
-            if s > sure + 10.0 { page = other; first = m; sure = s; quarters = q }
-            if sure >= CLEAR { break }
+            let (m, s, l) = which_model(r, other)
+            if worth(s, l) > best + 10.0 { page = other; first = m; sure = s; quarters = q; best = worth(s, l) }
+            if best >= CLEAR { break }
         }
     }
     let pieces: Vec<Piece> = []
@@ -187,14 +191,18 @@ priv const BARS: [u32; 11] = [0x7c, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x5c, 0x3a, 0x
 /// Pieces less sure than this are no text.
 priv const LEAST: f64 = 50.0
 
-/// Reads the longest pieces with one model after the other, and says which one did best and how well.
-priv fn which_model(r: Reader, p: Sheet) -> (u64, f64) needs { std.tasks.Tasks } {
+/// How much speaks for a direction: single letters prove little, whole lines a lot.
+priv fn worth(sure: f64, long: f64) -> f64 { sure * std.f64.min(1.0, (long + 3.0) / (SHORT + 3.0)) }
+
+/// Reads the longest pieces with one model after the other. Says which one did best, how sure it is,
+/// and how many letters the pieces have on average.
+priv fn which_model(r: Reader, p: Sheet) -> (u64, f64, f64) needs { std.tasks.Tasks } {
     let (ids, others): (Vec<u64>, Vec<u64>) = ([], [])
     for i in 0..p.strips.list.len() { if like_text(p, p.strips.list[i]) { ids.push(i) } else { others.push(i) } }
     if ids.is_empty() { ids = others }
     ids.sort_by { (a: u64, b: u64) -> Ordering => (p.strips.list[b].x1 - p.strips.list[b].x0).cmp(p.strips.list[a].x1 - p.strips.list[a].x0) }
     ids.truncate(SAMPLE)
-    let (best, top) = (0u64, -1.0f64)
+    let (best, top, long) = (0u64, -1.0f64, 0.0f64)
     for m in 0..r.models.len() {
         let found = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> (f64, f64) {
             let (g, _) = cut_out(p.g, p.ink, p.strips, i, room_for(r, m))
@@ -208,10 +216,15 @@ priv fn which_model(r: Reader, p: Sheet) -> (u64, f64) needs { std.tasks.Tasks }
         let (sum, n) = (0.0f64, 0.0f64)
         for k in 0..std.num.min(marks.len(), std.num.max(1, found.len() / 2)) { sum += marks[k].0; n += marks[k].1 }
         let mean = if n == 0.0 { 0.0 } else { sum / n }
-        if mean > top { top = mean; best = m }
+        if mean > top {
+            top = mean
+            best = m
+            long = 0.0
+            for x in marks { long += x.1 / marks.len().to_f64() }
+        }
         if mean >= CLEAR { break }
     }
-    (best, top)
+    (best, top, long)
 }
 
 /// As high as a line of the usual letters, and not part of a picture.

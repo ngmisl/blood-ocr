@@ -38,8 +38,10 @@ More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/aweso
     Total | 65 | 8,135.50
 
 It reads PNG, JPEG, WebP, BMP, GIF, JBIG2 and TIFF, with all pages of a TIFF, also in the fax compression
-that scanners use for black and white (Group 3 and 4). It does not read JPEG 2000. It finds the language itself, line by line; `--eng` or
-`--ara` leaves the other one out. Pages may lie askew or be turned by a quarter or a half.
+that scanners use for black and white (Group 3 and 4). It does not read JPEG 2000.
+
+It finds the language itself, line by line; `--eng` or `--ara` leaves the other one out. Pages may lie askew
+or be turned by a quarter or a half.
 
 Take the latest Blood. Nothing here is pinned to a version.
 
@@ -118,7 +120,7 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-22 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
+23 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
 languages, a TIFF of two pages, JBIG2), the order of columns and tables, faint letters, noise and empty pages,
 and the codes of fax and JBIG2. All text in the samples is invented.
 

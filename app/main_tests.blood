@@ -30,6 +30,7 @@ Total | 65 | 8,135.50
 test "a letter that lies askew, in black and white" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.png")?; assert t == LETTER } }
 test "the same letter turned by a quarter" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("turned.png")?; assert t == LETTER } }
 test "the same letter packed with JBIG2" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.jb2")?; assert t == LETTER } }
+test "only two lines, turned to the left" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("sideways.png")?; assert t == "Invoice 2047 for two pumps\nPay AED 18,640.50 by 14 March\n" } }
 test "a table with rules" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("table.png")?; assert t == TABLE } }
 test "a photo of the table, dark at one side" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("photo.jpg")?.replace("[?]", ""); assert t == TABLE } }
 
