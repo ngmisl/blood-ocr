@@ -11,7 +11,7 @@ Its weights are in `ocr/model_digits.blood`. To make them anew:
    ones it had never seen when it was tested.
 2. Get a list of Arabic words, one a line. Used was the one inside Tesseract's Arabic model
    (`combine_tessdata -u`, then `dawg2wordlist`).
-3. Draw lines of text. 14,000 of them take a few minutes; some 460,000 were used.
+3. Draw lines of text. 14,000 of them take a few minutes; 896,000 were used in all.
 
        python3 tools/digits/lines.py train1.npz train 14000 1 FONTS WORDS
        python3 tools/digits/lines.py val.npz val 3000 1 FONTS WORDS
@@ -20,5 +20,9 @@ Its weights are in `ocr/model_digits.blood`. To make them anew:
 
        python3 tools/digits/train.py digits.npz 8000 0.004 val.npz train*.npz
        python3 tools/pack_digits.py digits.npz
+
+   The weights here come from three rounds, each going on from the one before (`--from`): 3,000 steps at a rate of
+   0.005, 8,000 at 0.004 and 6,000 at 0.003. `lines.py` was changed between them, and is here as it was in the last
+   round. The change that helped most: words stand as close together as the typeface wants it.
 
 All numbers and sentences in these lines are put together by chance. No real document was used.

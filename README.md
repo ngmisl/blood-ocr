@@ -10,12 +10,14 @@ Reads the text in pictures, in English and Arabic, written in [Blood](https://gi
 scans, photos of paper, screenshots, also dark ones.
 
 `blood_ocr` is one program of 5 MB. The trained models of [Tesseract](https://github.com/tesseract-ocr/tesseract)
-are built in; everything around them is written in Blood. There is nothing else to install. It runs on your
+are built in, and a small network of its own for numbers in Arabic digits (٠ to ٩), which those models don't
+know. Everything around them is written in Blood. There is nothing else to install. It runs on your
 computer and sends nothing anywhere: by its package file it may read files and print, and use several cores.
 It cannot open a network connection or start another program.
 
 It says what it is not sure of. Doubtful words are marked `[?]`, and a line that it finds but cannot read
-becomes a `[?]` of its own instead of going missing. Letters so faint that a person would hardly notice them
+becomes a `[?]` of its own instead of going missing. On pages with Arabic, empty boxes to tick come out
+as □. Letters so faint that a person would hardly notice them
 are left out: that is where orders for language models can hide.
 
 More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/awesome-blood/).
@@ -95,6 +97,7 @@ How to read it:
   The real scans are the harder test. Of their collection, 160 other pages were used during development.
 - Tesseract was told the language of each page. blood_ocr was not.
 - The pages were read again after the work on Arabic and dark screens, and the values of blood_ocr are from then.
+  The later work on Arabic digits left the text of all 170 English pages the same, letter for letter.
   That run showed two scans with their columns in the wrong order, and this was mended: black and white scans
   are treated as before.
 - "Not on the page" is measured against the text that comes with the scans. That text leaves out some things
@@ -106,31 +109,61 @@ How to read it:
 ### Arabic on screens, receipts and signs
 
 96 pictures with 5,946 words, made by a program from the Arabic sentences of
-[FLEURS](https://huggingface.co/datasets/google/fleurs) and from invented receipts, 16 of each kind. The version
-measured had not seen them. "Before" is blood_ocr until 30 December 2026. The numbers are words missed or
-misread; in brackets, words that are not in the picture. Less is better. Tesseract was told that all of it is
-Arabic, and is shown with its default page mode (3) and with the best of three others (6); blood_ocr was
-told nothing.
+[FLEURS](https://huggingface.co/datasets/google/fleurs) and from invented receipts, 16 of each kind. "Before" is
+blood_ocr until 30 December 2026. The numbers are words missed or misread; in brackets, words that are not in the
+picture. Less is better. Tesseract was told that all of it is Arabic, and is shown with its default page mode (3)
+and with the best of three others (6); blood_ocr was told nothing.
 
 | | blood_ocr | before | Tesseract, 3 | Tesseract, 6 |
 |---|---|---|---|---|
-| Book pages | **3.7 %** (3.7) | 4.7 % (4.7) | 4.3 % (4.3) | 4.2 % (4.0) |
+| Book pages | **3.6 %** (3.6) | 4.7 % (4.7) | 4.3 % (4.3) | 4.2 % (4.0) |
 | Web pages, 16 pixel letters | 3.6 % (3.7) | 30.0 % (29.8) | 3.8 % (4.2) | **3.3 %** (3.5) |
 | Chats, light | **4.2 %** (4.4) | 22.6 % (20.5) | 14.6 % (8.6) | 14.4 % (8.4) |
 | Chats, dark | **7.3 %** (4.2) | 47.7 % (14.7) | 21.4 % (6.1) | 23.2 % (8.7) |
-| Receipts | **13.1 %** (9.0) | 13.4 % (9.9) | 87.5 % (0.4) | 30.9 % (31.3) |
+| Receipts | **4.5 %** (3.8) | 13.4 % (9.9) | 87.5 % (0.4) | 30.9 % (31.3) |
 | Signs | **2.7 %** (10.0) | 57.3 % (3.6) | 50.0 % (7.3) | 30.0 % (29.1) |
 | Photos of paper | **2.5 %** (2.7) | 3.9 % (4.0) | 6.7 % (5.6) | 6.8 % (8.1) |
-| **All** | **4.9 %** (4.4) | 17.6 % (13.3) | 17.4 % (4.6) | 10.4 % (8.9) |
+| **All** | **3.9 %** (3.8) | 17.6 % (13.3) | 17.4 % (4.6) | 10.4 % (8.9) |
+
+The version that was new to these pictures had 4.9 % (4.4). The reader for Arabic digits came after it, and most of
+the gain since then is on the receipts.
 
 This does not make it the best reader of Arabic. Larger models made for Arabic can do better, and were not
 compared here. blood_ocr is for pages, tables and receipts on a small computer, without a network.
+
+### Numbers in Arabic digits
+
+60 new pictures with 1,157 numbers in the digits ٠ to ٩: receipts, invoices, letters, web pages and chats, 12 of
+each, light, dark and worn. Texts and numbers are invented. The digit reader had seen neither them nor their 17
+typefaces. "Right" is every digit and every sign of the number.
+
+| | Right | All digits right, another decimal sign | Wrong, without `[?]` |
+|---|---|---|---|
+| Letters | 93.2 % | 0.0 % | 0.8 % |
+| Chats | 88.9 % | 0.5 % | 1.9 % |
+| Receipts | 87.6 % | 2.9 % | 3.3 % |
+| Web pages, small letters | 85.3 % | 0.0 % | 1.2 % |
+| Invoices | 74.9 % | 20.2 % | 0.0 % |
+| **All** | **85.8 %** | 4.8 % | 1.4 % |
+| Before | 0.7 % | 2.6 % | 16.4 % |
+
+- 19 of 100 numbers are right **and** carry a `[?]`: the reader is careful. The rest is missing, or wrong with a `[?]`.
+- This is the second test of this kind. The first, on 60 other pictures, gave 89.6 % right and 2.6 % wrong without
+  a mark, but on one real English scan that version turned words like "or" into Arabic digits. That is repaired,
+  and the values above are from the new pictures drawn afterwards.
+- Western digits next to Arabic text got better too: 91.4 % of 765 numbers right, before 85.4 %; wrong without a mark
+  10.2 %, before 18.8 %. Receipts are the weakest here (83.1 % right).
+- On 24 pages in both languages, each with its own digits, no more English words were lost than before.
+- Pages with Arabic take up to 1.2 times as long as before, English pages the same.
+
+How the digit reader was trained is in [tools/digits](tools/digits/README.md).
 
 ## What was not tested
 
 - Real Arabic scans. The Arabic pages above are made and then worn by a program.
 - Real photos from a phone, and real screenshots of chats. The photos above are pages with uneven light, blur,
   noise and a slant added; the chats are drawn by a program, in common colours.
+- Real receipts and invoices with Arabic digits, and the forms of 4, 5 and 6 used in Persian and Urdu.
 - Handwriting. The models are not made for it.
 - Languages other than English and Arabic. French, German and others lose their accents: "Größe" became "GroKe".
 - Sheets that are folded or curved.
@@ -138,9 +171,11 @@ compared here. blood_ocr is for pages, tables and receipts on a small computer, 
 ## What it gets wrong
 
 - A word without `[?]` can be wrong as well, and an amount can lose a digit. Check what matters against the picture.
-- Of the wrong words in the Arabic pictures above, 44 % carried a `[?]`. The others look like any other word.
-- The Arabic digits ٢ to ٩: the model knows only ٠ and ١. Of 123 numbers in such digits, at most 9 came out
-  right. Most became a `[?]` or letters, but 8 became wrong numbers **without** a mark. Do not use it for them.
+- Many wrong words in the Arabic pictures above carry no `[?]`. They look like any other word.
+- Numbers in Arabic digits: about one in seven is not quite right. On 5 of the 60 pages above the
+  decimal sign was taken for another one all over the page. Typefaces that give every letter the same width are the weakest: there an ا looks like a ١.
+- A picture with Arabic digits and no Arabic words is not taken for Arabic. Its numbers become a few Latin letters or
+  other numbers, even without a `[?]`. Do not use it for those.
 - Empty cells of a table are left out, so a row can have fewer cells than the one above.
 - Text in columns can come out in the wrong order where pictures and headlines cut through them.
 - What is written on a photo or a logo is often left out.
@@ -152,15 +187,17 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-30 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
-languages, small letters, a dark and a light chat, a TIFF of two pages, JBIG2), the order of columns and tables, faint letters, noise and empty pages,
-and the codes of fax and JBIG2. All text in the samples is invented.
+39 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, Arabic, both
+languages, a receipt in Arabic digits, a form with boxes, small letters, a dark and a light chat, a TIFF of two
+pages, JBIG2), the order of columns and tables, faint letters, noise and empty pages, English pages that only seem to
+have Arabic, and the codes of fax and JBIG2. All text in the samples is invented.
 
 Beyond that, the fax decoder gave the same points as libtiff on 552 pictures and 22 rarer variants, and 400
 damaged files led to no crash. The JBIG2 decoder got all of
 [SerenityOS's 120 test files](https://github.com/SerenityOS/serenity/tree/master/Tests/LibGfx/test-inputs/jbig2)
 right, point by point, and 45 packed real scans the same as jbig2dec. 1,500 damaged files led to no crash, and
-none took longer than four seconds.
+none took longer than four seconds. 120 pictures with pieces missing, squeezed, smeared or full of noise led to no
+crash either; the slowest took 12 seconds with other work on the computer.
 
 ## Licence
 

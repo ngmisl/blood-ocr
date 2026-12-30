@@ -17,6 +17,12 @@ They keep their own terms; the licence of this project does not change them.
 Tesseract and its models are Copyright Google Inc. and the Tesseract contributors, under the Apache License,
 Version 2.0. The text is in [LICENSE-APACHE](LICENSE-APACHE).
 
+## What the digit reader learned from
+
+`ocr/model_digits.blood` was trained for this project, on lines of text drawn in the typefaces that
+`tools/digits/fonts.txt` names, from [Google Fonts](https://github.com/google/fonts) and Debian packages, with words from
+the list inside Tesseract's Arabic model. Neither the typefaces nor the drawn lines are in this repository.
+
 ## Leptonica
 
 `ocr/picture.blood` makes pictures larger and smaller the way [Leptonica](http://www.leptonica.org/) 1.84 does,
