@@ -1,1 +1,1 @@
-Workspace { members: ["ocr", "app"] }
+Workspace { members: ["ocr", "app", "tools/arabic/cut"] }

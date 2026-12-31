@@ -1,0 +1,74 @@
+# set, family, how often it is drawn, file
+train	AlanSans	1	AlanSans[wght].ttf
+train	Alexandria	1	Alexandria[wght].ttf
+train	Almarai	2	Almarai-Bold.ttf
+train	Almarai	2	Almarai-Light.ttf
+train	Almarai	2	Almarai-Regular.ttf
+train	Alyamama	1	Alyamama[wght].ttf
+train	Amiri	30	Amiri-Bold.ttf
+train	Amiri	30	Amiri-Regular.ttf
+train	BalooBhaijaan2	1	BalooBhaijaan2[wght].ttf
+train	Beiruti	1	Beiruti[wght].ttf
+train	Changa	1	Changa[wght].ttf
+train	DejaVuSans	10	DejaVuSans-Bold.ttf
+train	DejaVuSans	10	DejaVuSans.ttf
+train	ElMessiri	1	ElMessiri[wght].ttf
+train	Estedad	1	Estedad[wght].ttf
+train	Fustat	1	Fustat[wght].ttf
+train	Harmattan	1	Harmattan-Bold.ttf
+train	Harmattan	1	Harmattan-Regular.ttf
+train	IBMPlexSansArabic	2	IBMPlexSansArabic-Bold.ttf
+train	IBMPlexSansArabic	2	IBMPlexSansArabic-Light.ttf
+train	IBMPlexSansArabic	2	IBMPlexSansArabic-Regular.ttf
+train	KacstDigital	1	KacstDigital.ttf
+train	KacstFarsi	1	KacstFarsi.ttf
+train	KacstLetter	1	KacstLetter.ttf
+train	KacstNaskh	2	KacstNaskh.ttf
+train	KacstOffice	2	KacstOffice.ttf
+train	KacstOne	1	KacstOne-Bold.ttf
+train	KacstOne	1	KacstOne.ttf
+train	KacstScreen	1	KacstScreen.ttf
+train	KacstTitle	1	KacstTitle.ttf
+train	Kufam	1	Kufam[wght].ttf
+train	Lalezar	1	Lalezar-Regular.ttf
+train	Lateef	1	Lateef-Bold.ttf
+train	Lateef	1	Lateef-Light.ttf
+train	Lateef	1	Lateef-Regular.ttf
+train	MarkaziText	2	MarkaziText[wght].ttf
+train	Mirza	1	Mirza-Bold.ttf
+train	Mirza	1	Mirza-Regular.ttf
+train	NotoKufiArabic	6	NotoKufiArabic[wght].ttf
+train	NotoNaskhArabic	10	NotoNaskhArabic[wght].ttf
+train	NotoNaskhArabicUI	2	NotoNaskhArabicUI[wght].ttf
+train	NotoSansArabic	10	NotoSansArabic[wdth,wght].ttf
+train	NotoSansArabicUI	2	NotoSansArabicUI[wdth,wght].ttf
+train	PakType Naqsh	1	PakType Naqsh.ttf
+train	PakType Naskh Basic	1	PakType Naskh Basic.ttf
+train	PakType Naskh Basic Farsi	1	PakType Naskh Basic Farsi.ttf
+train	PakType Naskh Basic SA	1	PakType Naskh Basic SA.ttf
+train	PakType Naskh Basic Sindhi	1	PakType Naskh Basic Sindhi.ttf
+train	PakType Naskh Basic Urdu	1	PakType Naskh Basic Urdu.ttf
+train	Parastoo	1	Parastoo[wght].ttf
+train	ReadexPro	1	ReadexPro[HEXP,wght].ttf
+train	ReemKufi	1	ReemKufi[wght].ttf
+train	Ruwudu	1	Ruwudu-Bold.ttf
+train	Ruwudu	1	Ruwudu-Regular.ttf
+train	Tajawal	2	Tajawal-Bold.ttf
+train	Tajawal	2	Tajawal-Light.ttf
+train	Tajawal	2	Tajawal-Regular.ttf
+train	Vazirmatn	2	Vazirmatn[wght].ttf
+train	Zain	1	Zain-Bold.ttf
+train	Zain	1	Zain-Light.ttf
+train	Zain	1	Zain-Regular.ttf
+train	ae_Arab	2	ae_Arab.ttf
+train	ae_Cortoba	1	ae_Cortoba.ttf
+train	ae_Salem	1	ae_Salem.ttf
+train	nazli	1	nazli.ttf
+train	nazlib	1	nazlib.ttf
+train	titr	1	titr.ttf
+test	Cairo	1	Cairo[slnt,wght].ttf
+test	KacstBook	1	KacstBook.ttf
+test	Mada	1	Mada[wght].ttf
+test	ScheherazadeNew	1	ScheherazadeNew-Bold.ttf
+test	ScheherazadeNew	1	ScheherazadeNew-Regular.ttf
+test	ae_AlArabiya	1	ae_AlArabiya.ttf

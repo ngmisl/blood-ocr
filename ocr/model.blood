@@ -20,7 +20,8 @@ pub struct Model {
 }
 
 /// One entry of the model's alphabet. Number 0 is the space.
-priv struct Letter { text: str, turn: Turn, digit: bool }
+/// `mark`: an Arabic vowel mark. It has no place of its own in a word, and the word lists leave it out.
+priv struct Letter { text: str, turn: Turn, digit: bool, mark: bool }
 
 /// How a letter behaves in a line, by the classes of Unicode's rules for mixed directions.
 @derive(Eq, Copy)
@@ -264,6 +265,7 @@ priv fn read_letters(d: [u8]) -> Vec<Letter> fails { BadModel } {
             text: if i == 0 { " " } else if f.is_empty() { "" } else { f[0].clone() },
             turn,
             digit: kind & 8 != 0,
+            mark: f.len() > 1 && f[0] >= "\u{64b}" && f[0] <= "\u{652}",
         })
     }
     out

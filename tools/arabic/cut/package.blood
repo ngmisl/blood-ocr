@@ -1,0 +1,3 @@
+/// Only for training: saves the lines of made-up pages, see ../README.md.
+Package { name: "cut", version: "0.1.0", entry: "cut.main", caps: [.Env, .Fs, .Stdio, .Scheduler],
+  deps: [Dep { name: "ocr", caps: [.Scheduler] }, Dep { name: "image", source: .Blood, caps: [] }] }

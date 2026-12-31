@@ -240,6 +240,14 @@ test "two rules that look like an Arabic word don't make an English page Arabic"
     assert !has_only_specks_of_arabic(page)
 }
 
+fn token(text: str, sure: f64, known: bool) -> Token { Token { text: text.clone(), sure, known, x0: 0.0, x1: 9.0 } }
+
+test "a few letters by themselves on an English page are no Arabic" {
+    assert is_crumb([token("ها", 91.0, true)]) && is_crumb([token("إلي", 87.0, true)]) && is_crumb([token("1995", 96.0, true), token("١", 90.0, true)])
+    assert !is_crumb([token("Approved", 96.0, true), token("by", 96.0, true)]) && !is_crumb([token("Dubai", 96.0, true), token("دبي", 95.0, true)])
+    assert !is_crumb([token("المدير", 90.0, true)]) && !is_crumb([token("من", 84.0, true), token("قسم", 88.0, true), token("بيع", 82.0, true)])
+}
+
 fn maybe_two(sure: f64, lead: f64) -> Seen {
     let g = Guess { says: says_of("٢"), sure, amount: false, points: (0.0, 0.0, 0.0) }
     Seen { lo: 0.0, hi: 9.0, left: 0.0, right: 9.0, arabic: g.clone(), western: g, lead }

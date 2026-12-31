@@ -7,8 +7,9 @@ They keep their own terms; the licence of this project does not change them.
 - The trained models for English and Arabic are the files `eng.traineddata` and `ara.traineddata` of
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast), tag 4.1.0. `tools/pack_models.py` checks
   their checksums and packs them into the source files `ocr/model_eng.blood` and `ocr/model_ara.blood`, so that
-  nothing has to be installed. The English one is unchanged. In the Arabic one the network is unchanged, but
-  every word of its word list is turned around, because the network spells the other way.
+  nothing has to be installed. The English one is unchanged. In the Arabic one the network was trained further for
+  this project, see `tools/arabic`, and every word of its word list is turned around, because the network spells
+  the other way.
 - In `ocr/`, `model.blood`, `network.blood`, `noise.blood`, `books.blood`, `search.blood` and parts of `picture.blood`
   and `line.blood` follow [Tesseract](https://github.com/tesseract-ocr/tesseract) 5: the file format, the
   layers of the network, the search for the best reading and the rules for words and numbers. They are
@@ -16,6 +17,18 @@ They keep their own terms; the licence of this project does not change them.
 
 Tesseract and its models are Copyright Google Inc. and the Tesseract contributors, under the Apache License,
 Version 2.0. The text is in [LICENSE-APACHE](LICENSE-APACHE).
+
+## What the Arabic network learned from
+
+It was trained further on lines drawn for this project, with
+
+- sentences from the training part of [FLEURS](https://huggingface.co/datasets/google/fleurs), Arabic, by Google,
+  under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), cut and put together anew,
+- words from the Arabic list of [langdata_lstm](https://github.com/tesseract-ocr/langdata_lstm), Apache License 2.0,
+- the typefaces that `tools/arabic/fonts.txt` names, from [Google Fonts](https://github.com/google/fonts) and Debian
+  packages.
+
+None of these are in this repository, and neither are the drawn lines.
 
 ## What the digit reader learned from
 

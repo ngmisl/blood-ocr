@@ -1,0 +1,21 @@
+namespace cut
+
+priv const HIGH: u64 = 36
+
+/// `cut pages PICTURE...` cuts every page into its lines. `cut lines PICTURE...` takes every picture for one line.
+/// Both write `PICTURE.cuts`: for every line its width in four bytes, and then its points, 36 rows of them, as the
+/// network gets them, plus 128. Most lines get the room that the reader starts with, some the room it tries later.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 || (args[0] != "pages" && args[0] != "lines") { std.sys.Stdio.eprintln("cut pages|lines PICTURE..."); return 2 }
+    for k in 1..args.len() {
+        let f = args[k]
+        let g = ocr.gray_of(image.decode(std.sys.Fs.read(f)?, image.Caps.default()) catch { _ => { std.sys.Stdio.eprintln("$f: no picture"); return 2 } })
+        let room: (f64, f64) = if k % 6 == 0 { (0.2, 0.2) } else if k % 6 == 3 { (0.04, 0.04) } else { (0.1, 0.2) }
+        let lines: Vec<ocr.Gray> = if args[0] == "pages" { ocr.lines_for_training(g, room, HIGH) } else { [ocr.line_for_training(g, HIGH)] }
+        let o = std.bytes.Bytes.new()
+        for l in lines { let size: Vec<u8> = []; for i in 0..4 { size.push((l.w >> (8 * i) & 255).to_u8()) }; o.push_bytes(size.view_of()); o.push_bytes(l.px.view_of()) }
+        std.sys.Fs.write("$f.cuts", o.view_of().to_vec())?
+    }
+    0
+}

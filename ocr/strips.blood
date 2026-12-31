@@ -447,6 +447,40 @@ priv fn part_lines(mut list: Vec<Strip>, mut groups: Vec<Vec<u32>>, ink: Ink) {
     }
 }
 
+/// The highest and the lowest ink of the letters of a piece, column by column.
+priv struct Edges { top: Vec<i32>, low: Vec<i32> }
+
+priv fn edges_of(ink: Ink, list: [Strip], of_blob: [u32]) -> Vec<Edges> {
+    let out: Vec<Edges> = []
+    for s in list { let n = std.num.max(0, s.x1 - s.x0).to_u64(); out.push(Edges { top: Vec.filled(n, 0x7fffffffi32), low: Vec.filled(n, -1i32) }) }
+    for y in 0..ink.h { for k in ink.rows[y]..ink.rows[y + 1] {
+        let r = ink.runs[k]
+        let at = of_blob[r.blob.to_u64()]
+        if at == NO_STRIP { continue }
+        let s = at.to_u64()
+        for x in std.num.max(r.x0.to_i64(), list[s].x0)..std.num.min(r.x1.to_i64(), list[s].x1) {
+            let c = (x - list[s].x0).to_u64()
+            if out[s].low[c] < 0 { out[s].top[c] = y.to_i32() }
+            out[s].low[c] = y.to_i32()
+        }
+    } }
+    out
+}
+
+/// How far a dot is from the ink above or below it. What stands in the line, as a full stop does, is at home there.
+priv fn gap_to(s: Strip, e: Edges, b: Blob, size: i64) -> i64 {
+    let mid = over_foot(b, s)
+    if mid * 10 <= size && mid * 10 >= -12 * size { return 0 }
+    let gap = std.i64.MAX
+    for x in std.num.max(s.x0, b.x0 - 1)..std.num.min(s.x1, b.x1 + 1) {
+        let c = (x - s.x0).to_u64()
+        if e.low[c] < 0 { continue }
+        let (top, low) = (e.top[c].to_i64(), e.low[c].to_i64())
+        gap = std.num.min(gap, if low < b.y0 { b.y0 - low } else if top >= b.y1 { top - b.y1 + 1 } else { 1 })
+    }
+    gap
+}
+
 /// Dots, commas and accents go to the piece they are next to. A dash on its own is a piece too.
 priv fn add_dots(ink: Ink, g: Gray, look: Look, arabic: bool, mut list: Vec<Strip>, mut of_blob: Vec<u32>) -> Vec<u32> {
     let size = ink.size
@@ -459,12 +493,14 @@ priv fn add_dots(ink: Ink, g: Gray, look: Look, arabic: bool, mut list: Vec<Stri
     let first: Vec<Strip> = []
     let spans: Vec<(i64, i64)> = []
     for s in list { first.push(s); spans.push(span_of(s)) }
+    let edges = edges_of(ink, first, of_blob)
     let (small, home): (Vec<u64>, Vec<u32>) = ([], [])
     for i in 0..ink.blobs.len() {
         let b = ink.blobs[i]
         if of_blob[i] != NO_STRIP || b.area < least || high(b) > 2 * size || wide(b) > 4 * size { continue }
-        if wide(b) > 2 * high(b) && in_dashes(ink, i) { continue }
+        if wide(b) > 2 * high(b) && in_dashes(ink, i, arabic) { continue }
         let (best, near) = (NO_STRIP, std.i64.MAX)
+        let close: Vec<u64> = []
         for s in 0..first.len() {
             if first[s].pic != ink.pic[i] || spans[s].0 > b.y1 + 3 * size || spans[s].1 < b.y0 - 3 * size { continue }
             let t = seen_at(first[s], (b.x0 + b.x1).to_f64() / 2.0)
@@ -473,6 +509,15 @@ priv fn add_dots(ink: Ink, g: Gray, look: Look, arabic: bool, mut list: Vec<Stri
             let off = std.num.max(0, -meet(b.y0, b.y1, t.y0, t.y1))
             if side * 10 > 8 * high || off * 10 > 4 * high { continue }
             if 2 * off + side < near { near = 2 * off + side; best = s.to_u32() }
+            if side == 0 { close.push(s) }
+        }
+        // Between two lines: the dots of the upper one, or a hamza on the lower one? The letter decides that is nearer.
+        if close.len() > 1 {
+            let least_gap = std.i64.MAX
+            for s in close {
+                let gap = gap_to(first[s], edges[s], b, size)
+                if gap < least_gap { least_gap = gap; if gap <= size { best = s.to_u32() } }
+            }
         }
         small.push(i)
         home.push(best)
@@ -647,17 +692,18 @@ priv fn places_in(ink: Ink, list: [Strip], of_blob: [u32]) -> (Vec<Vec<u8>>, Vec
 }
 
 /// Is it one of many dashes in a row, a dashed rule?
-priv fn in_dashes(ink: Ink, i: u64) -> bool {
+priv fn in_dashes(ink: Ink, i: u64, arabic: bool) -> bool {
     let a = ink.blobs[i]
-    let (alike, thin) = (0u64, 0u64)
+    let (alike, thin, left, right) = (0u64, 0u64, 0i64, 0i64)
     for b in ink.blobs {
         if b.x0 == a.x0 || high(b) * 3 >= ink.size || meet(a.y0 - 1, a.y1 + 1, b.y0, b.y1) <= 0 { continue }
         let far = -meet(a.x0, a.x1, b.x0, b.x1)
         if far < 2 * wide(a) && wide(b) * 2 > wide(a) && wide(b) < 2 * wide(a) { alike += 1 }
-        if far < 4 * ink.size { thin += 1 }
+        if far < 4 * ink.size { thin += 1; if b.x0 < a.x0 { left += wide(b) } else { right += wide(b) } }
     }
-    // The date 2026-04-26 has two dashes as well.
-    alike > 1 || thin > 3
+    // The date 2026-04-26 has two dashes as well. And in Arabic the two dots of a small `ة` run together to one, but
+    // there is far more blank between those of several words than in a rule.
+    alike > 1 || (thin > 3 && (!arabic || std.num.max(left, right) * 3 > 4 * ink.size))
 }
 
 /// The network wants to see a line with the room for tall and for low letters, also where there are

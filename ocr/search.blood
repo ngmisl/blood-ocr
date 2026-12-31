@@ -2,11 +2,13 @@
 ///
 /// The network says the same letter several times in a row, or nothing in between. The search keeps
 /// the best few ways to read the line up to each place, some of them bound to the word lists. A way
-/// outside the lists pays 2.25 times as much for every doubt, as in Tesseract.
+/// outside the lists pays 2.25 times as much for every doubt, as in Tesseract, and more with the Arabic model.
 namespace ocr
 
 priv const WIDTH: u64 = 5
 priv const DOUBT: f32 = 2.25
+/// Arabic letters often differ by a dot only. This only helps to choose: how sure a word is said to be stays the same.
+priv const DOUBT_ARABIC: f32 = 3.0
 priv const CHANCE: f32 = -0.085
 priv const WORST: f32 = -20.0
 /// Below this, a letter can't be part of a word from the lists.
@@ -65,6 +67,8 @@ priv struct Search {
     second: u32,
     /// Where words begin in the word lists.
     begin: u64,
+    /// `DOUBT` or `DOUBT_ARABIC`.
+    doubt: f32,
 }
 
 priv fn beam(listed: bool, n: Next) -> u64 { (if listed { 3 } else { 0 }) + match n { .Anything => 0, .Same => 1, .Other => 2 } }
@@ -94,7 +98,7 @@ priv fn six() -> Six {
 priv fn read_odds(m: Model, o: Odds, step: f64) -> Vec<Word> {
     let s = Search {
         ways: [], places: starts_of(m.books), old: six(), new: six(), fresh: [.None, .None, .None],
-        codes: o.codes, blank: m.blank.to_u32(), class: Vec.filled(o.codes, 2u8), first: 0, second: 0, begin: 0,
+        codes: o.codes, blank: m.blank.to_u32(), class: Vec.filled(o.codes, 2u8), first: 0, second: 0, begin: 0, doubt: if m.letters.any({ l => l.turn is .Right }) { DOUBT_ARABIC } else { DOUBT },
     }
     s.begin = s.places.len()
     let row = Vec.filled(o.codes, 0.0f32)
@@ -222,13 +226,14 @@ priv fn print_after(s: Search, at: u32, code: u32) -> u64 {
 priv fn same_again(mut s: Search, w: Way, at: u32, sure: f32, listed: bool, n: Next) {
     if listed && sure <= WORST_IN_WORD { return }
     let cost = if listed { sure } else { sure * DOUBT }
+    let price = if listed { sure } else { sure * s.doubt }
     if !listed && cost < WORST && w.code != s.blank { return }
-    offer(mut s, beam(listed, n), Way { code: w.code, letter: w.letter, kind: w.kind, fresh: false, starts: false, ends: false, again: true, sure: cost, score: w.score + cost, before: at, from: 0, to: 0, print: w.print })
+    offer(mut s, beam(listed, n), Way { code: w.code, letter: w.letter, kind: w.kind, fresh: false, starts: false, ends: false, again: true, sure: cost, score: w.score + price, before: at, from: 0, to: 0, print: w.print })
 }
 
 priv fn new_letter(mut s: Search, m: Model, code: u32, letter: u32, sure: f32, listed: bool, n: Next, at: u32) {
     let print = print_after(s, at, code)
-    let way = Way { code, letter, kind: .Free, fresh: false, starts: false, ends: false, again: false, sure: sure * DOUBT, score: score_after(s, at, sure * DOUBT), before: at, from: 0, to: 0, print }
+    let way = Way { code, letter, kind: .Free, fresh: false, starts: false, ends: false, again: false, sure: sure * DOUBT, score: score_after(s, at, sure * s.doubt), before: at, from: 0, to: 0, print }
     if !listed {
         offer(mut s, beam(false, n), way)
         // After a space, a word from the lists may begin. The space itself doesn't pay for the doubt.
@@ -261,10 +266,16 @@ priv fn new_letter(mut s: Search, m: Model, code: u32, letter: u32, sure: f32, l
     let (from, to, first) = (0u64, s.begin, true)
     if before is .Some(p) {
         // Words don't touch each other.
-        if (p.fresh && p.letter != 0) || p.to == p.from { return }
+        let mark = p.letter != 0 && m.letters[p.letter.to_u64()].mark
+        if (p.fresh && p.letter != 0 && !mark) || p.to == p.from { return }
         from = p.from
         to = p.to
-        first = p.fresh
+        first = p.fresh && !mark
+        // `كتابًا` is the word `كتابا` of the list: a vowel mark leaves the places as they are.
+        if m.letters[letter.to_u64()].mark {
+            offer(mut s, beam(true, n), Way { kind: if p.fresh { .Word } else { p.kind }, fresh: p.fresh, starts: first, ends: p.ends && !p.fresh, from, to, ..way })
+            return
+        }
     }
     let start = s.places.len()
     let c = follow_letter(m.books, m.letters, letter.to_u64(), mut s.places, from, to)

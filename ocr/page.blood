@@ -6,7 +6,7 @@ pub struct Reader {
     models: Vec<Model>,
     /// Does the model know letters that are read from the right?
     right: Vec<bool>,
-    /// This model is only asked for numbers.
+    /// This model is only asked for numbers, and for Latin words that are clear beyond doubt.
     numbers: Option<u64>,
     curves: Curves,
     /// Only asked on pages with Arabic text.
@@ -25,7 +25,7 @@ pub enum Language { English, Arabic }
 
 /// Reads with the models that are built in. With several languages, every page and every doubtful
 /// word is tried with each of them. The Arabic model often drops digits, so numbers are read with the
-/// English one even where only Arabic is asked for.
+/// English one even where only Arabic is asked for, and so are Latin words that are clear beyond doubt.
 pub fn Reader.built_in(languages: [Language]) -> Reader fails { BadModel } {
     let models: Vec<Model> = []
     for l in languages { models.push(match l { .English => unpack(ENG, ENG_SIZE)?, .Arabic => unpack(ARA, ARA_SIZE)? }) }
@@ -199,14 +199,21 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
     if sure < NO_TEXT && page.strips.list.len() >= 10 { page.strips.list = [] }
     let ids: Vec<u64> = []
     for i in 0..page.strips.list.len() { ids.push(i) }
-    let read = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Reading { read_strip(r, page, i, first, !r.right[first]) })
+    let read = std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Reading { read_strip(r, page, i, first, if r.right[first] { .Any } else { .Clear }) })
     let found: Vec<Option<Piece>> = []
     for x in read { found.push(x.piece.clone()) }
     // Only a page that surely has some Arabic may have a little of it anywhere.
     if !r.right[first] && has_arabic(found) {
         let again: Vec<u64> = []
         for i in 0..found.len() { if weak_piece(found[i]) { again.push(i) } }
-        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
+        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Reading { read_strip(r, page, i, first, .Any) })
+        for k in 0..again.len() { found[again[k]] = new[k].piece.clone(); read[again[k]] = new[k].clone() }
+    }
+    // Stains and rules look like short Arabic words. On a page in English, a few letters by themselves are not taken for Arabic.
+    if !r.right[first] && (!has_arabic(found) || has_only_specks_of_arabic(found)) {
+        let again: Vec<u64> = []
+        for i in 0..found.len() { if found[i] is .Some(x) { if is_crumb(x.words) { again.push(i) } } }
+        let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> Reading { read_strip(r, page, i, first, .None) })
         for k in 0..again.len() { found[again[k]] = new[k].piece.clone(); read[again[k]] = new[k].clone() }
     }
     if r.digits is .Some(d) { if has_arabic(found) && !has_only_specks_of_arabic(found) {
@@ -214,7 +221,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         let old = std.mem.replace(mut page.strips, find_strips(page.ink, page.g, page.look, true))
         let (kept, fresh): (Vec<Option<u64>>, Vec<u64>) = ([], [])
         for i in 0..page.strips.list.len() { kept.push(same_strip(old.list, page.strips.list[i], page.ink.size)); if kept[i] is .None { fresh.push(i) } }
-        let new = std.tasks.par_map_dynamic(fresh, 1, |i: u64| -> Reading { read_strip(r, page, i, first, false) })
+        let new = std.tasks.par_map_dynamic(fresh, 1, |i: u64| -> Reading { read_strip(r, page, i, first, .Any) })
         let (all, at): (Vec<Reading>, u64) = ([], 0)
         for k in kept { match k { .Some(j) => { all.push(read[j].clone()) }, .None => { all.push(new[at].clone()); at += 1 } } }
         read = all
@@ -232,7 +239,7 @@ pub fn read_page(r: Reader, move g: Gray) -> Page needs { std.tasks.Tasks } {
         if !boxes.is_empty() {
             let again: Vec<u64> = []
             for b in boxes { paint_over(mut page.ink, b.0); if !again.contains(b.1) { again.push(b.1) } }
-            let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> (Reading, Vec<Seen>) { (read_strip(r, page, i, first, false), if latin[i] { only_clear(look_for_numbers(d, page, i)) } else { look_for_numbers(d, page, i) }) })
+            let new = std.tasks.par_map_dynamic(again, 1, |i: u64| -> (Reading, Vec<Seen>) { (read_strip(r, page, i, first, .Any), if latin[i] { only_clear(look_for_numbers(d, page, i)) } else { look_for_numbers(d, page, i) }) })
             for k in 0..again.len() { read[again[k]] = new[k].0.clone(); seen[again[k]] = new[k].1.clone() }
         }
         same_points(mut seen, lead)
@@ -259,6 +266,8 @@ priv fn same_strip(list: [Strip], s: Strip, size: i64) -> Option<u64> { list.fin
 priv fn only_noise(pieces: [Piece], tried: u64) -> bool {
     let (sum, n) = (0.0f64, 0u64)
     for p in pieces { for t in p.words { let l = letters_long(t.text); sum += t.sure * l.to_f64(); n += l } }
+    // One line of many that looks like text and cannot be read is chance. Where most are like that, it may be handwriting.
+    if n == 0 { return pieces.len() * 4 < tried }
     n < 2 * tried + 4 && sum < DOUBTFUL * n.to_f64()
 }
 
@@ -304,6 +313,21 @@ priv fn has_only_specks_of_arabic(found: [Option<Piece>]) -> bool {
         for c in t.text.chars() { if c >= 0x621 && c <= 0x64a { arabic += 1 } else if (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) { latin += 1 } }
     } } }
     arabic * 30 < latin
+}
+
+/// Some Arabic letters or digits, but no word that is clearly one.
+priv fn is_crumb(words: [Token]) -> bool {
+    let (any, all, sum) = (false, 0u64, 0.0f64)
+    for t in words {
+        let n: u64 = 0
+        for c in t.text.chars() { if c >= 0x621 && c <= 0x64a { n += 1 } else if c >= 0x660 && c <= 0x669 { any = true } }
+        if n == 0 { continue }
+        if (n >= 4 && t.sure >= 85.0) || (n == 3 && t.known && t.sure >= 92.0) { return false }
+        any = true
+        all += n
+        sum += t.sure * n.to_f64()
+    }
+    any && !(all >= 6 && sum >= 80.0 * all.to_f64())
 }
 
 /// A line with Latin words that are really there, and hardly any Arabic.
@@ -519,6 +543,31 @@ priv fn numbers_alone(r: Reader, p: Sheet, i: u64, move old: Vec<Part>) -> Vec<P
 
 priv fn letters_in(r: Reader, parts: [Part]) -> str { let out = ""; for t in parts { out.push(text_of(r.models[t.model], t.word, false)) }; out }
 
+/// Latin words in an Arabic line that are clear beyond doubt take the place of what the Arabic model made of them.
+priv fn with_latin(r: Reader, move old: Vec<Part>, new: [Part]) -> Vec<Part> {
+    let latin: Vec<Part> = []
+    for t in new {
+        let n: u64 = 0
+        for l in t.word.letters { if r.models[t.model].letters[l.to_u64()].turn is .Left { n += 1 } }
+        if n < 3 || n * 10 < t.word.letters.len() * 7 || t.word.sure < (if n > 3 { SURELY_LATIN } else { SURELY_LATIN + 10.0 }) { continue }
+        let free = true
+        for o in old { let mid = (o.word.left + o.word.right) / 2.0; if mid > t.word.left && mid < t.word.right && !o.doubt { free = false } }
+        if free { latin.push(t.clone()) }
+    }
+    if latin.is_empty() { return old }
+    let out: Vec<Part> = []
+    let next: u64 = 0
+    for o in old {
+        let mid = (o.word.left + o.word.right) / 2.0
+        while next < latin.len() && latin[next].word.left < mid { out.push(latin[next].clone()); next += 1 }
+        let under = false
+        for t in latin { under = under || (mid > t.word.left && mid < t.word.right) }
+        if !under { out.push(o.clone()) }
+    }
+    while next < latin.len() { out.push(latin[next].clone()); next += 1 }
+    out
+}
+
 priv fn without_latin(r: Reader, parts: [Part]) -> Vec<Part> { let out: Vec<Part> = []; for t in parts { if !has_left(r.models[t.model], t.word) { out.push(t.clone()) } }; out }
 
 /// These columns of a line, cut down to the height of what stands there: the time in a chat is
@@ -575,13 +624,18 @@ priv fn most_used(r: Reader, parts: [Part], first: u64) -> u64 {
 /// What was read in a line, word by word, and what became of it.
 priv struct Reading { parts: Vec<Part>, piece: Option<Piece> }
 
-priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Reading {
+/// How much Arabic there may be in a line: any, only what is clear, or none.
+@derive(Eq, Copy)
+priv enum Arabic { Any, Clear, None }
+
+priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, arabic: Arabic) -> Reading {
+    let strict = arabic != .Any
     let s = p.strips.list[i]
     if in_picture(p, s) && (s.letters < 4 || (s.x1 - s.x0) < 2 * (s.y1 - s.y0)) { return Reading { parts: [], piece: .None } }
     let parts = read_with(r, p, i, first, room_for(r, first))
-    if in_doubt(parts) { for m in 0..r.models.len() { if m != first {
+    if in_doubt(parts) { for m in 0..r.models.len() { if m != first && !(arabic == .None && r.right[m]) {
         let new = read_with(r, p, i, m, room_for(r, m))
-        if only_numbers(r, m) { parts = better_of(r, strict, true, parts, without_latin(r, new)); continue }
+        if only_numbers(r, m) { parts = with_latin(r, better_of(r, strict, true, parts, without_latin(r, new)), new); continue }
         if r.right[m] && !r.right[first] && mostly_arabic(r, new) { for k in 0..parts.len() { if parts[k].word.letters.len() <= 3 && !has_digit(r.models[first], parts[k].word) { parts[k].doubt = true } } }
         parts = better_of(r, strict, false, parts, new)
     } } }
@@ -594,7 +648,7 @@ priv fn read_strip(r: Reader, p: Sheet, i: u64, first: u64, strict: bool) -> Rea
     // Something from the line above or below may stand in the way.
     let lost = like_text(p, s) && s.letters >= 8 && s.x1 - s.x0 > 5 * (s.y1 - s.y0)
     if lost && part_sure(parts) < BAD {
-        for m in 0..r.models.len() { if only_numbers(r, m) { continue }; for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
+        for m in 0..r.models.len() { if only_numbers(r, m) || (arabic == .None && r.right[m]) { continue }; for room in [(0.04f64, -0.25f64), (-0.25, 0.04)] {
             let new = read_with(r, p, i, m, room)
             if part_sure(new) > part_sure(parts) && !(strict && only_looks_arabic(r, parts, new, -1.0, 1.0e9)) { parts = new }
         } }
@@ -708,16 +762,20 @@ priv fn only_looks_arabic(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64)
 /// Where an Arabic word is hard to read, the English model finds a short one of its own, and is not very sure of it.
 priv fn only_looks_latin(r: Reader, old: [Part], new: [Part], lo: f64, hi: f64) -> bool {
     let (was, here, there, latin, listed): (bool, Vec<Word>, Vec<Word>, bool, bool) = (false, [], [], false, true)
-    for t in old { here.push(t.word.clone()); was = was || has_right(r.models[t.model], t.word) }
+    let (letters, word) = (0u64, false)
+    for t in old { here.push(t.word.clone()); let right = has_right(r.models[t.model], t.word); was = was || right; word = word || (right && t.word.known && t.word.letters.len() > 1) }
     for t in new {
         let mid = (t.word.left + t.word.right) / 2.0
         if mid <= lo || mid >= hi { continue }
         there.push(t.word.clone())
         latin = latin || has_left(r.models[t.model], t.word)
         listed = listed && t.word.known
+        for l in t.word.letters { if r.models[t.model].letters[l.to_u64()].turn is .Left { letters += 1 } }
     }
+    // `US` and `WS` are in the English list, but also look like `كل` and `ذلك`.
+    let short = letters < 4
     let sure = mean_sure(there)
-    was && latin && sure < SURELY_LATIN && !(listed && sure > mean_sure(here) + 30.0)
+    was && latin && ((short && word) || (sure < SURELY_LATIN && !(listed && !short && sure > mean_sure(here) + 30.0)))
 }
 
 /// Latin words in Arabic lines that are really there are read this surely or more.
@@ -863,4 +921,26 @@ priv fn better_number(r: Reader, here: [Part], g: Guess, arabic: bool, sure: f64
     // The same digits: then it is about a comma, a percent sign or a gap that isn't there, and it needs no mark for that.
     if digits_of(was) == digits_of(number_text(g.says, false)) { return 100.0 * sure >= DOUBTFUL }
     100.0 * sure > mean_sure(old)
+}
+
+/// The lines of a page with Arabic, from top to bottom, as the Arabic model gets to see them. Its training needs
+/// them: see `tools/arabic`. `room` is how much paper is left above and below, as a share of the height.
+pub fn lines_for_training(move g: Gray, room: (f64, f64), high: u64) -> Vec<Gray> {
+    if g.w < 8 || g.h < 8 { return [] }
+    let p = if is_dark(g) { lay_flat(negative(g)) } else { lay_flat(g) }
+    p.strips = find_strips(p.ink, p.g, p.look, true)
+    let ids: Vec<u64> = []
+    for i in 0..p.strips.list.len() { if p.strips.list[i].letters > 0 { ids.push(i) } }
+    ids.sort_by({ a, b => (p.strips.list[a].y0 + p.strips.list[a].y1).cmp(p.strips.list[b].y0 + p.strips.list[b].y1) })
+    let out: Vec<Gray> = []
+    for i in ids { let (c, _) = cut_out(p.g, p.ink, p.strips, i, room); if c.w > 0 && c.h > 0 { out.push(line_for_training(c, high)) } }
+    out
+}
+
+/// A line as it goes into the network: so high, and 128 more than the numbers there.
+pub fn line_for_training(g: Gray, high: u64) -> Gray {
+    let v = network_input(scale_to(g, high))
+    let px = Vec.with_capacity<u8>(v.v.len())
+    for x in v.v { px.push((x.to_i64() + 128).to_u8()) }
+    Gray { w: v.w, h: v.h, px }
 }

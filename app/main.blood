@@ -6,7 +6,7 @@ priv const USAGE: str = "blood_ocr: reads the text in pictures: scans, photos, s
   blood_ocr words FILE       every word on a line of its own, with its place and how sure it is
 
   --eng, --ara    only this language. Without them: English and Arabic, also mixed.
-                  With --ara alone, numbers are still read, and Latin words are not
+                  With --ara alone, numbers are still read, and Latin words only if clear
   --plain         read: no [?] after words that may be wrong
 
 Reads PNG, JPEG, WebP, BMP, GIF and TIFF, all pages of it, also black and white as scanners write it.
