@@ -151,8 +151,43 @@ programs were told that the text is Arabic.
 - Commas are read far better than before, but about 3 of 100 full stops now come out as a comma.
 - Pictures with Arabic take about 1.4 times as long as before: 0.5 seconds each on 4 cores.
 
-This does not make it the best reader of Arabic. Larger models made for Arabic can do better, and were not
-compared here. blood_ocr is for pages, tables and receipts on a small computer, without a network.
+This does not make it the best reader of Arabic. blood_ocr is for pages, tables and receipts on a small
+computer, without a network.
+
+### Against a larger Arabic model
+
+On 1 January 2027, [ByteAI-OCR-NANO v3.1](https://huggingface.co/byte-ai-sa/byteai-ocr-nano), Compact profile,
+was run on 30 of the Arabic pictures above, made the same way, 1,376 words, and scored the same way for both:
+a word counts as missed when it is not in the output exactly, vowel marks, punctuation and digit style aside.
+Less is better.
+
+| | blood_ocr | ByteAI-OCR-NANO Compact |
+|---|---|---|
+| Book pages | **0.4 %** | 3.5 % |
+| Web pages, 16 pixel letters | **1.1 %** | 3.5 % |
+| Chats, light and dark | **1.1 %** | 2.9 % |
+| Receipts | 9.7 % | **8.6 %** |
+| Signs | 1.8 % | 1.8 % |
+| Photos of paper | **1.8 %** | 4.6 % |
+| **All** | **1.67 %** (23 of 1,376) | 3.85 % (53 of 1,376) |
+
+How to read it:
+
+- These pictures flatter blood_ocr. They are drawn by a program, in typefaces close to its training, and
+  ByteAI is made for real documents: it also gives layout, HTML tables, places of words and handwriting,
+  which blood_ocr does not. Its own scores on real Arabic pages and tables (ArabicDocBench 59.7, KITAB tables
+  86.75 % TEDS) were not tested here, and on real scans it may well be ahead.
+- Only the Compact profile was run, not Full. On this computer, busy with other work, blood_ocr took
+  1.17 seconds a picture and 29 MB of memory, ByteAI 4.4 seconds and 519 MB, with about 526 MB of files
+  against one 5.5 MB program. ByteAI says 386 ms an invoice on 6 cores, warm.
+- On an invented Arabic tax invoice both got every total right. ByteAI's table was cleaner, but it dropped
+  a quantity of 1 and wrote "INVoICE". blood_ocr marked one word `[?]` and kept every row.
+- On the hardest receipt both failed the amounts: ByteAI dropped the decimal points, blood_ocr missed
+  all seven amounts. Neither is to be trusted on receipt amounts without checking them against the picture.
+- ByteAI's errors come out looking sure. blood_ocr marks some of its own `[?]`, not all.
+
+ByteAI's licence allows benchmarking, also publishing it, and restricts running a competing OCR service.
+Its weights were deleted after the run. Nothing of it is in this project.
 
 ### Numbers in Arabic digits
 
