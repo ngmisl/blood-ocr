@@ -262,6 +262,8 @@ How the digit reader was trained is in [tools/digits](tools/digits/README.md).
 - Small tables without rules stay lines if they have only two columns, or no numbers and fewer than five rows.
 - Without rules between the rows, a cell with several lines becomes several rows. A heading over several columns
   stands over one of them.
+- Several rows of nothing but words between two rules can come out as one row: they look like cells with several
+  lines. With numbers in a column they are told apart.
 - Text in columns can come out in the wrong order where pictures and headlines cut through them.
 - What is written on a photo or a logo is often left out.
 - Stamps, signatures and drawings can turn into a few senseless letters, most of them marked `[?]`.
@@ -272,7 +274,7 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-53 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
+54 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
 Arabic, both languages, Latin names between Arabic words, a receipt in Arabic digits, a form with boxes, small
 letters, a dark and a light chat, a sign, a TIFF of two pages, JBIG2), the order of columns and tables, tables with gaps
 and blocks that only look like a table, faint letters,

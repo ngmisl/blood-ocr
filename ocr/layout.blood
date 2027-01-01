@@ -88,7 +88,7 @@ priv fn ruled_rows(move all: Vec<Bit>, rules: [Rule]) -> Vec<Bit> {
         let deep: u64 = 0
         for c in band { deep = std.num.max(deep, c.len()) }
         // Two columns of an article between two rules are no row.
-        if deep > 3 && bands.len() < 3 { continue }
+        if deep > 3 && bands.len() < 3 || are_rows(all, band) { continue }
         let row = Bit { cells: [], sure: 100.0, letters: 0, votes: 0, x0: 1.0e9, x1: 0.0, top: 1.0e9, base: 0.0, size: 0.0 }
         for c in band {
             let ids: Vec<u64> = []
@@ -114,6 +114,24 @@ priv fn ruled_rows(move all: Vec<Bit>, rules: [Rule]) -> Vec<Bit> {
     for i in 0..all.len() { if !used[i] { out.push(all[i].clone()) } }
     out
 }
+
+/// Words go on in the next line of a cell, numbers do not. Where numbers stand one below the other, each level with a
+/// line of another column, and nothing stands between them, there are several rows between the two rules.
+priv fn are_rows(all: [Bit], band: [Vec<u64>]) -> bool {
+    for c in band {
+        if c.len() < 2 || c.any({ k => !is_number(all[k].cells[0].text) }) { continue }
+        let (beside, between) = (false, false)
+        for d in band {
+            let level: u64 = 0
+            for i in d { if c.any({ k => are_level(all[k], all[i]) }) { level += 1 } else { between = true } }
+            beside = beside || d[0] != c[0] && level >= c.len()
+        }
+        if beside && !between { return true }
+    }
+    false
+}
+
+priv fn are_level(a: Bit, b: Bit) -> bool { std.f64.abs(a.base - b.base) <= 0.45 * std.f64.max(a.size, b.size) }
 
 /// A gap this wide, in letter sizes, parts two cells of a table. Half of it does if the line above
 /// or below has a gap there too.

@@ -156,6 +156,16 @@ test "a heading need not stand right above narrow numbers, and can reach over tw
     assert page_text(p, false).starts_with("|  | North shop |  | South shop |  |\n| --- | --- | --- | --- | --- |\n| Lamps | 12 | 14 | 9 | 11 |\n| Rugs | 4 | 6 | 3 | 8 |\n")
 }
 
+test "numbers below each other between two rules are rows, words are one cell" {
+    let x0: Vec<f64> = [50.0, 400.0, 700.0]
+    let p = page(lines_at(x0, ["Shop;2025;2026", "Ajman;1,204;1,377", "Dubai;(610);(702)", "Sum;594;675"], 100.0))
+    p.rules = [rule(60.0), rule(110.0), rule(260.0)]
+    assert page_text(p, false) == "| Shop | 2025 | 2026 |\n| --- | --- | --- |\n| Ajman | 1,204 | 1,377 |\n| Dubai | (610) | (702) |\n| Sum | 594 | 675 |\n"
+    p = page(lines_at(x0, ["Part;Use;Price", "Hose for;carries water;14.00", "the pump;to the tank", "Valve;stops it;31.00"], 100.0))
+    p.rules = [rule(60.0), rule(110.0), rule(210.0), rule(260.0)]
+    assert page_text(p, false) == "| Part | Use | Price |\n| --- | --- | --- |\n| Hose for the pump | carries water to the tank | 14.00 |\n| Valve | stops it | 31.00 |\n"
+}
+
 test "marks change no table, and the lines for other programs stay as they were" {
     let list = lines_at([50.0, 400.0, 700.0], ["Part:;Count;Price", "Hose;2;4.50", "Filter;1;22.50", "Valve;3;31.00"], 100.0)
     for i in 0..list.len() { list[i].words[0].sure = 40.0 }
