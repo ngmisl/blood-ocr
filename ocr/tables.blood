@@ -176,7 +176,9 @@ priv fn only_lacks_first(r: Laid, strips: [(f64, f64)]) -> bool {
 priv fn is_table(rows: [Laid], ruled: [Ruled], strips: [(f64, f64)]) -> bool {
     let n = rows.len()
     let (several, three, crossing, cells, labels): (Vec<bool>, u64, u64, u64, u64) = ([], 0, 0, 0, 0)
+    let high: f64 = 0.0
     for r in rows {
+        high += r.line.size
         let here: u64 = 0
         for c in r.cells { let t = c.text.replace(MARK, ""); if !t.trim().is_empty() { here += 1; if is_label(t) { labels += 1 } } }
         cells += here
@@ -193,6 +195,8 @@ priv fn is_table(rows: [Laid], ruled: [Ruled], strips: [(f64, f64)]) -> bool {
     let edges = if ruled[0].above { 1u64 } else { 0 } + if ruled[n - 1].below { 1 } else { 0 }
     if parts * 2 >= pairs && parts + edges >= 3 { return true }
     if labels * 3 > cells || cells * 2 < n * (strips.len() + 1) { return false }
+    // Lines closer to each other than letters are high are no lines: this was read sideways, or into a drawing.
+    if (rows[n - 1].line.y - rows[0].line.y) * n.to_f64() < high * (n - 1).to_f64() { return false }
     let all: u64 = 0
     for s in several { if s { all += 1 } }
     if all >= 3 && ruled[0].below && !any_digit(rows[0].line.text) { return true }

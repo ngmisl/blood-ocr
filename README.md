@@ -274,7 +274,7 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-54 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
+55 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
 Arabic, both languages, Latin names between Arabic words, a receipt in Arabic digits, a form with boxes, small
 letters, a dark and a light chat, a sign, a TIFF of two pages, JBIG2), the order of columns and tables, tables with gaps
 and blocks that only look like a table, faint letters,
