@@ -34,7 +34,7 @@ test "columns whose lines are not level" {
     assert (t.find("left column line number 4") ?? 0) < (t.find("right column line number 0") ?? 0)
 }
 
-test "a table is read row by row, with a bar between the cells" {
+test "a table is read row by row and written as Markdown" {
     let list: Vec<Piece> = []
     for i in 0..4 {
         let y = 120.0 + 50.0 * i.to_f64()
@@ -43,7 +43,7 @@ test "a table is read row by row, with a bar between the cells" {
         list.push(at("${i + 5}10.00", 700.0, 800.0, y))
     }
     let t = page_text(page(list), false)
-    assert t.contains("Item 0 | 12 | 510.00\nItem 1 | 22 | 610.00\n")
+    assert t == "| Item 0 | 12 | 510.00 |\n| --- | --- | --- |\n| Item 1 | 22 | 610.00 |\n| Item 2 | 32 | 710.00 |\n| Item 3 | 42 | 810.00 |\n"
 }
 
 test "an Arabic table begins at the right" {
@@ -55,7 +55,115 @@ test "an Arabic table begins at the right" {
         list.push(at("${i + 5}10.00", 50.0, 160.0, y))
     }
     let t = page_text(page(list), false)
-    assert t.contains("دهان أبيض | 12 | 510.00\n")
+    assert t.starts_with("| دهان أبيض | 12 | 510.00 |\n| --- | --- | --- |\n| دهان أبيض | 22 | 610.00 |\n")
+}
+
+/// Lines of a page, 50 points apart. The cells begin at the places in `x0`, and every letter is 12 points wide.
+priv fn lines_at(x0: [f64], lines: [str], from: f64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..lines.len() {
+        let cells = lines[i].split(";")
+        for k in 0..cells.len() { if !cells[k].is_empty() { out.push(at(cells[k], x0[k], x0[k] + 12.0 * letters_long(cells[k]).to_f64(), from + 50.0 * i.to_f64())) } }
+    }
+    out
+}
+priv fn rule(y: f64) -> Rule { Rule { x0: 45.0, x1: 960.0, y } }
+
+test "a cell stays in its column where a row has gaps" {
+    // Whether an amount was paid in or paid out is told by the column alone.
+    let list = lines_at([50.0, 200.0, 500.0, 650.0, 800.0], ["Date;Text;Out;In;Balance", "1 May;Rent;350.00;;890.00", "4 May;Transfer;;125.00;1,015.00", ";from Ajman", "9 May;Power;41.20;;973.80", ";Sum;391.20;125.00"], 200.0)
+    list.push(at("Account of the shop", 50.0, 300.0, 140.0))
+    list.push(at("Please tell us within 30 days if anything here is wrong.", 50.0, 900.0, 520.0))
+    let t = page_text(page(list), false)
+    assert t == "Account of the shop
+
+| Date | Text | Out | In | Balance |
+| --- | --- | --- | --- | --- |
+| 1 May | Rent | 350.00 |  | 890.00 |
+| 4 May | Transfer |  | 125.00 | 1,015.00 |
+|  | from Ajman |  |  |  |
+| 9 May | Power | 41.20 |  | 973.80 |
+|  | Sum | 391.20 | 125.00 |  |
+
+Please tell us within 30 days if anything here is wrong.
+"
+}
+
+test "an Arabic table with gaps" {
+    let list = lines_at([50.0, 250.0, 450.0, 750.0], ["ملاحظات;السعر;الكمية;الصنف", ";45.00;12;دهان أبيض", "من المخزن;;300;مسامير", ";820.00;;باب خشبي"], 100.0)
+    assert page_text(page(list), false) == "| الصنف | الكمية | السعر | ملاحظات |\n| --- | --- | --- | --- |\n| دهان أبيض | 12 | 45.00 |  |\n| مسامير | 300 |  | من المخزن |\n| باب خشبي |  | 820.00 |  |\n"
+}
+
+test "a bar in a cell does not begin the next one" {
+    let list = lines_at([50.0, 400.0, 700.0], ["Key;Count;Price", "a|b;1;2.00", "a\\|b;3;4.00", "C:\\;5;6.00"], 100.0)
+    assert page_text(page(list), false) == "| Key | Count | Price |\n| --- | --- | --- |\n| a\\|b | 1 | 2.00 |\n| a\\\\\\|b | 3 | 4.00 |\n| C:\\ | 5 | 6.00 |\n"
+}
+
+test "a line with cells that belongs to no table stays as it is" {
+    let list = lines_at([50.0, 400.0, 700.0], ["Till 4;a|b;18:22"], 100.0)
+    list.push(at("Thank you for your visit to our shop.", 50.0, 500.0, 150.0))
+    assert page_text(page(list), false) == "Till 4 | a|b | 18:22\nThank you for your visit to our shop.\n"
+}
+
+test "text, forms, letterheads and sums are no tables" {
+    let plain = lines_at([50.0], ["The pumps leave our store on Monday and reach", "you two days later. Our driver calls before he", "arrives, so please keep your phone near you."], 100.0)
+    assert page_text(page(plain), false) == "The pumps leave our store on Monday and reach\nyou two days later. Our driver calls before he\narrives, so please keep your phone near you.\n"
+    for block in [
+        "Name: Anna;City: Ajman;Room: 12\nFirm: Sample;Host: Omar;Floor: 3\nDate: 4 May;Time: 9:30;Badge: 118\nCar: none;Bag: one;Guide: yes\n",
+        "Harbour FZE;HARBOUR;Harbour House\nP.O. Box 4417;since 1987;14 Creek Road\nDubai;TRADING;Floor 3\n",
+        "Milk;6.50\nBrown bread;4.25\nEggs;13.00\nTotal;23.75\n",
+    ] {
+        let want = block.replace(";", " | ")
+        let p = page(lines_at([50.0, 400.0, 700.0], block.trim().split("\n"), 100.0))
+        // A rule below a letterhead or above a sum makes no table of it.
+        p.rules = [rule(210.0)]
+        assert page_text(p, false) == want
+    }
+}
+
+test "two columns are a table if rules say so" {
+    let x0: Vec<f64> = [50.0, 600.0]
+    let p = page(lines_at(x0, ["City;People", "Sharjah;1,800,000", "Ajman;504,000", "a town in the hills", "Fujairah;152,000"], 100.0))
+    assert page_text(p, false).starts_with("City | People\nSharjah | 1,800,000\n")
+    // Below the heading.
+    p.rules = [rule(110.0)]
+    assert page_text(p, false) == "| City | People |\n| --- | --- |\n| Sharjah | 1,800,000 |\n| Ajman | 504,000 |\n| a town in the hills |  |\n| Fujairah | 152,000 |\n"
+    // Around every row, and the last one has nothing but a name.
+    p = page(lines_at(x0, ["Name;Anna", "Room;12", "Guest"], 100.0))
+    p.rules = [rule(60.0), rule(110.0), rule(160.0), rule(210.0)]
+    assert page_text(p, false) == "| Name | Anna |\n| --- | --- |\n| Room | 12 |\n| Guest |  |\n"
+    // An underlined word is no such rule.
+    p.rules = [Rule { x0: 50.0, x1: 100.0, y: 60.0 }, Rule { x0: 50.0, x1: 100.0, y: 110.0 }, Rule { x0: 50.0, x1: 100.0, y: 160.0 }]
+    assert page_text(p, false) == "Name | Anna\nRoom | 12\nGuest\n"
+}
+
+test "what stands above and below a table is no part of it" {
+    let list = lines_at([50.0, 820.0], ["Sample Sport Journal;ISSN 1992", "4 May;18:22"], 60.0)
+    list.append_move(lines_at([50.0, 400.0, 600.0, 800.0], ["Hose;2;4.50;9.00", "Filter;1;22.50;22.50", "Valve;3;31.00;93.00", "Sum;;;124.50"], 190.0))
+    list.append_move(lines_at([50.0, 300.0], ["Page 130;Sample Sport Journal of Ajman, www.example.com"], 390.0))
+    assert page_text(page(list), false) == "Sample Sport Journal | ISSN 1992\n4 May | 18:22\n\n| Hose | 2 | 4.50 | 9.00 |\n| --- | --- | --- | --- |\n| Filter | 1 | 22.50 | 22.50 |\n| Valve | 3 | 31.00 | 93.00 |\n| Sum |  |  | 124.50 |\n\nPage 130 | Sample Sport Journal of Ajman, www.example.com\n"
+}
+
+test "a heading need not stand right above narrow numbers, and can reach over two columns" {
+    let p = page(lines_at([50.0, 500.0, 820.0], ["Subject;;Found on page", "The harbour;700", "The bridge;712", "The market;731"], 100.0))
+    for i in 0..p.pieces.len() { if p.pieces[i].x0 == 500.0 { p.pieces[i].x0 = 700.0; p.pieces[i].x1 = 736.0 } }
+    p.rules = [rule(110.0)]
+    assert page_text(p, false) == "| Subject | Found on page |\n| --- | --- |\n| The harbour | 700 |\n| The bridge | 712 |\n| The market | 731 |\n"
+    p = page(lines_at([50.0, 400.0, 500.0, 700.0, 800.0], ["Lamps;12;14;9;11", "Rugs;4;6;3;8", "Chairs;31;28;17;20", "Tables;7;5;6;2"], 150.0))
+    p.pieces.push(at("North shop", 400.0, 536.0, 100.0))
+    p.pieces.push(at("South shop", 690.0, 830.0, 100.0))
+    p.rules = [rule(60.0), rule(110.0), rule(310.0)]
+    assert page_text(p, false).starts_with("|  | North shop |  | South shop |  |\n| --- | --- | --- | --- | --- |\n| Lamps | 12 | 14 | 9 | 11 |\n| Rugs | 4 | 6 | 3 | 8 |\n")
+}
+
+test "marks change no table, and the lines for other programs stay as they were" {
+    let list = lines_at([50.0, 400.0, 700.0], ["Part:;Count;Price", "Hose;2;4.50", "Filter;1;22.50", "Valve;3;31.00"], 100.0)
+    for i in 0..list.len() { list[i].words[0].sure = 40.0 }
+    let p = page(list)
+    let t = page_text(p, true)
+    assert t.starts_with("| Part:[?] | Count[?] | Price[?] |\n| --- | --- | --- |\n") && t.replace("[?]", "") == page_text(p, false)
+    let lines = page_lines(p, false)
+    assert lines.len() == 4 && lines[1].text == "Hose | 2 | 4.50" && lines[1].cells == 3
 }
 
 test "doubtful words are marked, and a line that could not be read says so" {

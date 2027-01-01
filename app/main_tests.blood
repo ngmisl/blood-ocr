@@ -20,11 +20,13 @@ Sample Trading FZE
 "
 
 priv const TABLE: str = "Price list
-Item | Quantity | Price | Amount
-Office chair, black | 12 | 310.00 | 3,720.00
-LED panel 60x60 | 45 | 89.90 | 4,045.50
-Door handle, brass | 8 | 46.25 | 370.00
-Total | 65 | 8,135.50
+
+| Item | Quantity | Price | Amount |
+| --- | --- | --- | --- |
+| Office chair, black | 12 | 310.00 | 3,720.00 |
+| LED panel 60x60 | 45 | 89.90 | 4,045.50 |
+| Door handle, brass | 8 | 46.25 | 370.00 |
+| Total | 65 |  | 8,135.50 |
 "
 
 test "a letter that lies askew, in black and white" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("letter.png")?; assert t == LETTER } }
@@ -83,7 +85,7 @@ test "a chat with white letters on blue" { provide { std.sys.SystemFs, std.tasks
 test "dirt on the paper is no punctuation" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let t = text_of("specks.png")?
-        for line in ["Excavation | 118,204.50 | 64,310.25 | 182,514.75\n", "Raft, grade C40 | 902,450.00 | 223,119.50 | 1,125,569.50\n", "Site fencing | 9,475.00 | 1,280.60 | 10,755.60\n", "Net amount due (AED) | 1,401,826.80\n", "Checked by: B. Example, P.Eng.\n"] { assert t.contains(line) }
+        for line in ["\n\n| Works | Previous | This period | Total |\n| --- | --- | --- | --- |\n", "| Excavation | 118,204.50 | 64,310.25 | 182,514.75 |\n", "| Raft, grade C40 | 902,450.00 | 223,119.50 | 1,125,569.50 |\n", "| Site fencing | 9,475.00 | 1,280.60 | 10,755.60 |\n", "| Net amount due (AED) |  |  | 1,401,826.80 |\n\nChecked by: B. Example, P.Eng.\n"] { assert t.contains(line) }
         assert !t.contains("[?]")
     }
 }
@@ -112,7 +114,8 @@ test "only Arabic, and still the numbers" {
     }
 }
 
-const RECEIPT: str = "متجر الواحة\n٢٨/٩/٢٠٢٦ | ١٦:٠٥\nقهوة تركية | ٢ | ٤٨٫٥٠\nخبز عربي | ٦ | ١٣٫٢٠\nزيت زيتون | ١ | ٧٩٫٠٠\nعسل جبلي | ٣ | ٢٦٤٫٧٥\nالمجموع | ٤٠٥٫٤٥\nخصم ١٠٪ | ٤٠٫٥٥\nالمبلغ المطلوب | ٣٦٤٫٩٠\n"
+/// The date and the time stand by themselves: they are no heading of the list.
+const RECEIPT: str = "متجر الواحة\n٢٨/٩/٢٠٢٦ | ١٦:٠٥\n\n| قهوة تركية | ٢ | ٤٨٫٥٠ |\n| --- | --- | --- |\n| خبز عربي | ٦ | ١٣٫٢٠ |\n| زيت زيتون | ١ | ٧٩٫٠٠ |\n| عسل جبلي | ٣ | ٢٦٤٫٧٥ |\n| المجموع |  | ٤٠٥٫٤٥ |\n| خصم ١٠٪ |  | ٤٠٫٥٥ |\n| المبلغ المطلوب |  | ٣٦٤٫٩٠ |\n"
 test "a receipt in Arabic digits" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { let t = text_of("receipt.png")?.replace("[?]", ""); assert t == RECEIPT } }
 
 const FORM: str = "طلب توصيل\nطريقة الدفع عند الاستلام:\n□ نقدا داخل المتجر\n□ بطاقة مصرفية\nعدد الصناديق ١٤ والوزن ٢٣ كيلوغراما\n□ أوافق على شروط التوصيل\n"
@@ -135,7 +138,7 @@ test "a TIFF with two pages in Group 4" {
         assert ocr.count_pages(data) == 2
         let r = ocr.Reader.built_in([.English])?
         assert ocr.page_text(read_page_of(r, ocr.open_picture(data, 0)?), true) == LETTER
-        assert ocr.page_text(read_page_of(r, ocr.open_picture(data, 1)?), true).starts_with("Price list\nItem | Quantity | Price | Amount\n")
+        assert ocr.page_text(read_page_of(r, ocr.open_picture(data, 1)?), true).starts_with("Price list\n\n| Item | Quantity | Price | Amount |\n| --- | --- | --- | --- |\n")
     }
 }
 

@@ -33,11 +33,13 @@ More tools and projects in Blood: [Awesome Blood](https://ngmisl.github.io/aweso
     ./blood_ocr read samples/table.png
 
     Price list
-    Item | Quantity | Price | Amount
-    Office chair, black | 12 | 310.00 | 3,720.00
-    LED panel 60x60 | 45 | 89.90 | 4,045.50
-    Door handle, brass | 8 | 46.25 | 370.00
-    Total | 65 | 8,135.50
+
+    | Item | Quantity | Price | Amount |
+    | --- | --- | --- | --- |
+    | Office chair, black | 12 | 310.00 | 3,720.00 |
+    | LED panel 60x60 | 45 | 89.90 | 4,045.50 |
+    | Door handle, brass | 8 | 46.25 | 370.00 |
+    | Total | 65 |  | 8,135.50 |
 
 It reads PNG, JPEG, WebP, BMP, GIF, JBIG2 and TIFF, with all pages of a TIFF, also in the fax compression
 that scanners use for black and white (Group 3 and 4). It does not read JPEG 2000.
@@ -50,6 +52,28 @@ Take the latest Blood. Nothing here is pinned to a version.
 As a package in another Blood project. The only permission it asks for is to use several cores:
 
     Dep { name: "ocr", source: .Git { url: "https://github.com/ngmisl/blood-ocr", branch: "main", path: "ocr" }, caps: [.Scheduler] }
+
+`ocr.page_text` gives the text with Markdown tables. `ocr.page_lines` gives every line with its place, and
+` | ` between the cells of a table.
+
+### Tables
+
+A table comes out as a Markdown table. Every row has a cell for every column, also an empty one, so an account
+still shows whether an amount was paid in or paid out. A `|` inside a cell is written `\|`.
+
+**The first row always stands in the place of the heading, even if the table has none,** as with the items on a receipt:
+Markdown knows no table without a heading. Look at what it says before you take it for one.
+
+Lines are a table if their cells stand in the same columns, and if one of these is true as well:
+
+- Rules over the whole width part at least half of the rows, and there are three of them or more, with those at the
+  top and the foot.
+- A rule runs below the first row, that row has no digits, and three rows or more have several cells.
+- Three rows or more have three cells or more, and one column has numbers in it. Without numbers it takes five rows.
+
+Where no rules part the rows, half of the cells must have text, and a block with labels such as `Name:` in more than a
+third of its cells is a form. Other lines with cells stay lines, with ` | ` between the cells: the date and the time on
+a receipt, its sums if there are only two columns, the three parts of a letterhead.
 
 ## Compared with Tesseract
 
@@ -235,7 +259,9 @@ How the digit reader was trained is in [tools/digits](tools/digits/README.md).
   decimal sign was taken for another one all over the page. Typefaces that give every letter the same width are the weakest: there an ا looks like a ١.
 - A picture with Arabic digits and no Arabic words is not taken for Arabic. Its numbers become a few Latin letters or
   other numbers, even without a `[?]`. Do not use it for those.
-- Empty cells of a table are left out, so a row can have fewer cells than the one above.
+- Small tables without rules stay lines if they have only two columns, or no numbers and fewer than five rows.
+- Without rules between the rows, a cell with several lines becomes several rows. A heading over several columns
+  stands over one of them.
 - Text in columns can come out in the wrong order where pictures and headlines cut through them.
 - What is written on a photo or a logo is often left out.
 - Stamps, signatures and drawings can turn into a few senseless letters, most of them marked `[?]`.
@@ -246,9 +272,10 @@ What it prints comes from the picture. If a language model reads it, treat it as
 
     blood test
 
-44 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
+53 tests: the sample pictures in `samples/` (askew, turned, photographed, columns, a table, a scan full of specks,
 Arabic, both languages, Latin names between Arabic words, a receipt in Arabic digits, a form with boxes, small
-letters, a dark and a light chat, a sign, a TIFF of two pages, JBIG2), the order of columns and tables, faint letters,
+letters, a dark and a light chat, a sign, a TIFF of two pages, JBIG2), the order of columns and tables, tables with gaps
+and blocks that only look like a table, faint letters,
 noise and empty pages, English pages that only seem to have Arabic, and the codes of fax and JBIG2. All text in the
 samples is invented.
 

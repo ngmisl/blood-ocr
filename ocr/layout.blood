@@ -14,15 +14,24 @@ pub struct Line {
     pub size: f64,
 }
 
+/// What stands in one cell of a line, and from where to where.
+priv struct Cell { text: str, x0: f64, x1: f64 }
+
+/// A line and its cells from left to right. `top`: where the first line of a cell with several lines stands.
+/// `right`: the cells are read from the right.
+priv struct Laid { line: Line, cells: Vec<Cell>, top: f64, right: bool }
+
 /// What the layout moves around: a piece, or a whole row of a table with rules.
 priv struct Bit {
-    cells: Vec<str>,
+    cells: Vec<Cell>,
     sure: f64,
     letters: u64,
     /// Above 0 if it is read from the right, below 0 if from the left, 0 for numbers.
     votes: i64,
     x0: f64,
     x1: f64,
+    /// Where the first line and the last one stand.
+    top: f64,
     base: f64,
     size: f64,
 }
@@ -39,7 +48,7 @@ priv fn bit_of(p: Piece, mark: bool) -> Bit {
         for c in w.text.chars() { latin = latin || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
     }
     let votes = if p.right { letters.to_i64() } else if latin { -letters.to_i64() } else { 0 }
-    Bit { cells: [text], sure, letters, votes, x0: p.x0, x1: p.x1, base: p.base, size: p.size }
+    Bit { cells: [Cell { text, x0: p.x0, x1: p.x1 }], sure, letters, votes, x0: p.x0, x1: p.x1, top: p.base, base: p.base, size: p.size }
 }
 
 /// Between two rules that both pass over all of it stands one row of a table, even if a cell has
@@ -80,23 +89,25 @@ priv fn ruled_rows(move all: Vec<Bit>, rules: [Rule]) -> Vec<Bit> {
         for c in band { deep = std.num.max(deep, c.len()) }
         // Two columns of an article between two rules are no row.
         if deep > 3 && bands.len() < 3 { continue }
-        let row = Bit { cells: [], sure: 100.0, letters: 0, votes: 0, x0: 1.0e9, x1: 0.0, base: 0.0, size: 0.0 }
+        let row = Bit { cells: [], sure: 100.0, letters: 0, votes: 0, x0: 1.0e9, x1: 0.0, top: 1.0e9, base: 0.0, size: 0.0 }
         for c in band {
             let ids: Vec<u64> = []
             for i in c { ids.push(i) }
             ids.sort_by { (a: u64, b: u64) -> Ordering => by_number(all[a].base, all[b].base) }
-            let text = ""
+            let cell = Cell { text: "", x0: all[ids[0]].x0, x1: all[ids[0]].x1 }
             for i in ids {
                 used[i] = true
-                if !text.is_empty() { text.push(" ") }
-                text.push(all[i].cells[0])
+                if !cell.text.is_empty() { cell.text.push(" ") }
+                cell.text.push(all[i].cells[0].text)
+                cell.x0 = std.f64.min(cell.x0, all[i].x0)
+                cell.x1 = std.f64.max(cell.x1, all[i].x1)
                 row = Bit {
                     sure: std.f64.min(row.sure, all[i].sure), letters: row.letters + all[i].letters, votes: row.votes + all[i].votes,
                     x0: std.f64.min(row.x0, all[i].x0), x1: std.f64.max(row.x1, all[i].x1),
-                    base: std.f64.max(row.base, all[i].base), size: std.f64.max(row.size, all[i].size), ..row
+                    top: std.f64.min(row.top, all[i].base), base: std.f64.max(row.base, all[i].base), size: std.f64.max(row.size, all[i].size), ..row
                 }
             }
-            row.cells.push(text)
+            row.cells.push(cell)
         }
         out.push(row)
     }
@@ -123,8 +134,15 @@ pub fn Token.doubtful(t: Token) -> bool {
 
 priv const NEW_WORD: f64 = 85.0
 
+/// The lines of a page in reading order. The cells of a line are parted by ` | `, also in a table.
 pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
     let out: Vec<Line> = []
+    for l in lay_out(p, mark) { out.push(l.line.clone()) }
+    out
+}
+
+priv fn lay_out(p: Page, mark: bool) -> Vec<Laid> {
+    let out: Vec<Laid> = []
     let ids: Vec<u64> = []
     let first: Vec<Bit> = []
     for x in p.pieces { first.push(bit_of(x, mark)) }
@@ -150,16 +168,25 @@ pub fn page_lines(p: Page, mark: bool) -> Vec<Line> {
     out
 }
 
-/// The text of a page. An empty line parts blocks and paragraphs.
+/// The text of a page. An empty line parts blocks and paragraphs, and stands before and after every table.
 pub fn page_text(p: Page, mark: bool) -> str {
     let out = ""
-    let lines = page_lines(p, mark)
-    for i in 0..lines.len() {
-        if i > 0 {
-            if parted(lines[i - 1], lines[i]) { out.push("\n") }
+    let rows = lay_out(p, mark)
+    let tables = find_tables(rows, p.rules)
+    let (i, next) = (0u64, 0u64)
+    while i < rows.len() {
+        let starts = next < tables.len() && tables[next].from == i
+        let ended = next > 0 && tables[next - 1].end == i
+        if i > 0 && (starts || ended || parted(rows[i - 1].line, rows[i].line)) { out.push("\n") }
+        if starts {
+            out.push(as_markdown(rows, tables[next]))
+            i = tables[next].end
+            next += 1
+        } else {
+            out.push(rows[i].line.text)
+            out.push("\n")
+            i += 1
         }
-        out.push(lines[i].text)
-        out.push("\n")
     }
     out
 }
@@ -375,7 +402,7 @@ priv fn reading_order(rows: [Row], from_right: bool) -> Vec<u64> {
     out
 }
 
-priv fn read_rows(all: [Bit], rows: [Row], block: u64, mut out: Vec<Line>) {
+priv fn read_rows(all: [Bit], rows: [Row], block: u64, mut out: Vec<Laid>) {
     let whole: i64 = 0
     for r in rows { whole += votes_of(all, r.ids) }
     for n in 0..rows.len() {
@@ -404,8 +431,8 @@ priv fn gaps(all: [Bit], r: Row, mut out: Vec<Gap>) {
     }
 }
 
-priv fn make_line(all: [Bit], r: Row, block: u64, near: [Gap], right: bool) -> Line {
-    let cells: Vec<str> = []
+priv fn make_line(all: [Bit], r: Row, block: u64, near: [Gap], right: bool) -> Laid {
+    let cells: Vec<Cell> = []
     let sure: f64 = 100.0
     let last: Option<u64> = .None
     // Words that fill the line are text with wide blanks, no cells.
@@ -419,7 +446,7 @@ priv fn make_line(all: [Bit], r: Row, block: u64, near: [Gap], right: bool) -> L
             last = .Some(i)
             continue
         }
-        let text = all[i].cells[0].clone()
+        let new = all[i].cells[0].clone()
         let cell = true
         if last is .Some(k) {
             let gap = all[i].x0 - all[k].x1
@@ -432,10 +459,19 @@ priv fn make_line(all: [Bit], r: Row, block: u64, near: [Gap], right: bool) -> L
                 }
             }
         }
-        if cell { cells.push(text) } else { let n = cells.len() - 1; cells[n] = if right { "$text ${cells[n]}" } else { "${cells[n]} $text" } }
+        if cell { cells.push(new) } else { let n = cells.len() - 1; cells[n] = joined(cells[n], new, right) }
         last = .Some(i)
     }
-    if right { cells.reverse() }
-    let text = std.text.join(cells, " | ")
-    Line { text, sure, cells: cells.len(), x0: r.x0, x1: r.x1, block, y: r.y, size: r.size }
+    let (text, top) = ("", r.y)
+    for i in r.ids { top = std.f64.min(top, all[i].top) }
+    for k in 0..cells.len() {
+        if k > 0 { text.push(" | ") }
+        text.push(cells[if right { cells.len() - 1 - k } else { k }].text)
+    }
+    Laid { line: Line { text, sure, cells: cells.len(), x0: r.x0, x1: r.x1, block, y: r.y, size: r.size }, cells, top, right }
+}
+
+/// Two neighbours as one cell, `a` on the left.
+priv fn joined(a: Cell, b: Cell, right: bool) -> Cell {
+    Cell { text: if right { "${b.text} ${a.text}" } else { "${a.text} ${b.text}" }, x0: std.f64.min(a.x0, b.x0), x1: std.f64.max(a.x1, b.x1) }
 }

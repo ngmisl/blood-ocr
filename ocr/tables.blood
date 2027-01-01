@@ -1,0 +1,291 @@
+/// Finds the lines that are rows of a table, and writes them as a Markdown table (GFM).
+///
+/// Lines one below the other can be rows of one table if their cells stand in columns: the same blank strips go down
+/// between the cells of nearly all of them. Poems, forms and letterheads can look like that as well, so it is only a
+/// table if one of these is true, too:
+/// - Rules over the whole width part at least half of the rows, and there are three of them, with those above and below.
+/// - A rule runs below the first row, which has no digits: a heading. And three rows or more have several cells.
+/// - Three rows or more have three cells or more, and a column has numbers in it. Without numbers it takes five rows.
+/// Where no rules part the rows, half of the cells must have text, and hardly any a label such as `Name:`: that is a form.
+namespace ocr
+
+/// The rows `from..end`, and the blank strips between their columns, from left to right.
+priv struct Table { from: u64, end: u64, strips: Vec<(f64, f64)> }
+
+/// Does a rule over the whole width of a row run close above it, and close below it?
+@derive(Copy)
+priv struct Ruled { above: bool, below: bool }
+
+priv fn find_tables(rows: [Laid], rules: [Rule]) -> Vec<Table> {
+    let out: Vec<Table> = []
+    let ruled: Vec<Ruled> = []
+    for i in 0..rows.len() { ruled.push(rules_around(rows, i, rules)) }
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].cells.len() > 1 {
+            let t = grow(rows, ruled, i)
+            let own = standing_apart(rows[t.from..t.end], ruled[t.from..t.end], t.strips)
+            if own > 0 { t = grow(rows[0..i + own], ruled, i) }
+            if is_table(rows[t.from..t.end], ruled[t.from..t.end], t.strips) { i = t.end; out.push(t); continue }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Where there is more room than this between two rows, or between a row and its rule, in letter sizes, a table ends.
+priv const ROW_GAP: f64 = 5.0
+
+priv fn rules_around(rows: [Laid], i: u64, rules: [Rule]) -> Ruled {
+    let l = rows[i].line
+    // A rule can run close below the letters, and through the feet of some.
+    let (top, foot) = (rows[i].top - 0.3 * l.size, l.y - 0.3 * l.size)
+    let (from, end) = (rows[i].top - ROW_GAP * l.size, l.y + ROW_GAP * l.size)
+    if i > 0 { let a = rows[i - 1].line; if a.block == l.block { from = std.f64.max(from, a.y - 0.3 * a.size) } }
+    if i + 1 < rows.len() { let b = rows[i + 1]; if b.line.block == l.block { end = std.f64.min(end, b.top - 0.3 * b.line.size) } }
+    let out = Ruled { above: false, below: false }
+    for x in rules {
+        if x.x0 > l.x0 + l.size || x.x1 < l.x1 - l.size { continue }
+        if x.y >= from && x.y < top { out.above = true }
+        if x.y >= foot && x.y < end { out.below = true }
+    }
+    out
+}
+
+priv fn parted_by_rule(ruled: [Ruled], i: u64) -> bool { ruled[i].below && ruled[i + 1].above }
+
+/// The blank parts of a row, from the left edge of the page to the right one.
+priv fn blanks(r: Laid) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let end = -1.0e9f64
+    for c in r.cells { if c.x0 > end { out.push((end, c.x0)) }; end = std.f64.max(end, c.x1) }
+    out.push((end, 1.0e9))
+    out
+}
+
+/// What two blanks have in common, if that is enough to part two cells.
+priv fn common(a: (f64, f64), b: (f64, f64), size: f64) -> Option<(f64, f64)> {
+    let (lo, hi) = (std.f64.max(a.0, b.0), std.f64.min(a.1, b.1))
+    let least = std.f64.min(0.25 * CELL_GAP * size, 0.5 * std.f64.min(a.1 - a.0, b.1 - b.0))
+    if hi - lo >= least { .Some((lo, hi)) } else { .None }
+}
+
+/// The strips that are left with one more row: each as wide as that row leaves it, in two parts if a cell stands in
+/// the middle of it, and a new one for every gap of the row where none was. A strip that the row covers stays.
+priv fn with_row(strips: [(f64, f64)], r: Laid) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let free = blanks(r)
+    let used = Vec.filled(free.len(), false)
+    for s in strips {
+        let n = out.len()
+        for k in 0..free.len() { if common(s, free[k], r.line.size) is .Some(x) { out.push(x); used[k] = true } }
+        if out.len() == n { out.push(s) }
+    }
+    for k in 1..free.len() { if k + 1 < free.len() && !used[k] { out.push(free[k]) } }
+    out.sort_by { (a: (f64, f64), b: (f64, f64)) -> Ordering => by_number(a.0, b.0) }
+    out
+}
+
+/// Does a cell of the row cover a strip between two columns?
+priv fn crosses(r: Laid, strips: [(f64, f64)]) -> bool {
+    let free = blanks(r)
+    for s in strips {
+        let blank = false
+        for f in free { blank = blank || common(s, f, r.line.size).is_some() }
+        if !blank { return true }
+    }
+    false
+}
+
+/// From a row with several cells down, as long as the lines fit in the same columns. A line with a single cell, or one
+/// that runs across the columns, belongs to the table if another row comes after it, or if it stands between rules.
+priv fn grow(rows: [Laid], ruled: [Ruled], from: u64) -> Table {
+    let t = Table { from, end: from + 1, strips: with_row([], rows[from]) }
+    // `strips` is ahead of the table by the lines that may not belong to it.
+    let (strips, across, crossing) = (t.strips.clone(), false, 0u64)
+    for k in from + 1..rows.len() {
+        let a = rows[k - 1].line
+        let b = rows[k].line
+        let held = parted_by_rule(ruled, k - 1)
+        if a.block != b.block || !held && rows[k].top - a.y > ROW_GAP * std.f64.max(a.size, b.size) { break }
+        let over = crosses(rows[k], strips)
+        let several = rows[k].cells.len() > 1
+        if several {
+            let next = with_row(strips, rows[k])
+            // A new column can go through cells of the rows above.
+            if next.len() > strips.len() { crossing = 0; for i in from..k { if crosses(rows[i], next) { crossing += 1 } } }
+            if over { crossing += 1 }
+            if crossing > 1 + (k - from) / 4 { break }
+            strips = next
+        } else {
+            if over && across && !held { break }
+            if !over { strips = with_row(strips, rows[k]) }
+        }
+        across = over && !several
+        if several && !over || held && ruled[k].below { t.end = k + 1; t.strips = strips.clone() }
+    }
+    t.strips = without_lone_headings(rows[from..t.end], t.strips)
+    t
+}
+
+/// A heading need not stand right above the numbers of a narrow column. Two columns side by side are one if no row has
+/// text in both, and only the first row has any in one of them.
+priv fn without_lone_headings(rows: [Laid], strips: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let at = places(rows, strips)
+    for k in 0..strips.len() {
+        let (both, left, right) = (false, false, false)
+        for i in 0..rows.len() {
+            let (a, b) = (at[i].contains(k), at[i].contains(k + 1))
+            both = both || a && b
+            if i > 0 { left = left || a; right = right || b }
+        }
+        if both || left && right { out.push(strips[k]) }
+    }
+    out
+}
+
+/// How many lines at the top, such as the date and the time on a receipt, only happen to stand in the columns of the
+/// table below them: they lack a cell that a heading would have, and there is more room below them than between rows.
+priv fn standing_apart(rows: [Laid], ruled: [Ruled], strips: [(f64, f64)]) -> u64 {
+    let (at, steps): (Vec<u64>, Vec<f64>) = ([], [])
+    for i in 0..rows.len() {
+        if rows[i].cells.len() < 2 { continue }
+        if !at.is_empty() { steps.push(rows[i].line.y - rows[at[at.len() - 1]].line.y) }
+        at.push(i)
+    }
+    if steps.len() < 2 { return 0 }
+    let sorted = steps.clone()
+    sorted.sort_by { (a: f64, b: f64) -> Ordering => by_number(a, b) }
+    for k in 0..steps.len() {
+        let r = rows[at[k]]
+        if ruled[at[k]].below || r.cells.len() > strips.len() || only_lacks_first(r, strips) { return 0 }
+        if steps[k] > 1.4 * sorted[sorted.len() / 2] { return at[k + 1] }
+    }
+    0
+}
+
+/// Above the names of its rows, the heading of a table may be blank.
+priv fn only_lacks_first(r: Laid, strips: [(f64, f64)]) -> bool {
+    if r.cells.len() != strips.len() { return false }
+    let first = if r.right { strips.len() } else { 0 }
+    for c in r.cells { let (a, b) = columns_under(c, strips); if a <= first && first <= b { return false } }
+    true
+}
+
+priv fn is_table(rows: [Laid], ruled: [Ruled], strips: [(f64, f64)]) -> bool {
+    let n = rows.len()
+    let (several, three, crossing, cells, labels): (Vec<bool>, u64, u64, u64, u64) = ([], 0, 0, 0, 0)
+    for r in rows {
+        let here: u64 = 0
+        for c in r.cells { let t = c.text.replace(MARK, ""); if !t.trim().is_empty() { here += 1; if is_label(t) { labels += 1 } } }
+        cells += here
+        several.push(here > 1)
+        if here > 2 { three += 1 }
+        if crosses(r, strips) { crossing += 1 }
+    }
+    // Pairs of rows, and those that a rule parts.
+    let (pairs, parts) = (0u64, 0u64)
+    for i in 1..n { if several[i - 1] && several[i] { pairs += 1; if parted_by_rule(ruled, i - 1) { parts += 1 } } }
+    if pairs == 0 || strips.is_empty() || crossing * 4 > n { return false }
+    // A line above the table that only looks like its first row: it runs across the columns.
+    if crosses(rows[0], strips) && !ruled[0].above { return false }
+    let edges = if ruled[0].above { 1u64 } else { 0 } + if ruled[n - 1].below { 1 } else { 0 }
+    if parts * 2 >= pairs && parts + edges >= 3 { return true }
+    if labels * 3 > cells || cells * 2 < n * (strips.len() + 1) { return false }
+    let all: u64 = 0
+    for s in several { if s { all += 1 } }
+    if all >= 3 && ruled[0].below && !any_digit(rows[0].line.text) { return true }
+    three >= 5 || three >= 3 && has_numbers(rows, strips)
+}
+
+/// Are there numbers in at least half of a column, and in two rows or more? The heading doesn't count.
+priv fn has_numbers(rows: [Laid], strips: [(f64, f64)]) -> bool {
+    let at = places(rows, strips)
+    for column in 0..=strips.len() {
+        let (numbers, all) = (0u64, 0u64)
+        for i in 1..rows.len() { for k in 0..at[i].len() { if at[i][k] == column { all += 1; if is_number(rows[i].cells[k].text) { numbers += 1 } } } }
+        if numbers >= 2 && numbers * 2 >= all { return true }
+    }
+    false
+}
+
+/// More digits than letters: `12.50`, `AED 4,500`, `٣٦ ٪`, but not `P.O. Box 4417`.
+priv fn is_number(s: str) -> bool {
+    let (digits, letters) = (0u64, 0u64)
+    for c in s.replace(MARK, "").chars() {
+        if digit_char(c) { digits += 1 } else if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0xc0 && c < 0x2000 { letters += 1 }
+    }
+    digits > letters
+}
+
+priv fn digit_char(c: std.text.Char) -> bool { c >= '0' && c <= '9' || c >= 0x660 && c <= 0x669 }
+
+/// `Name:` or `Name: Miller`, but not `9:14`.
+priv fn is_label(s: str) -> bool { s.ends_with(":") || s.contains(": ") }
+
+priv fn any_digit(s: str) -> bool { for c in s.chars() { if digit_char(c) { return true } }; false }
+
+/// The column of every cell, counted from the left. What stands over several columns goes to the one where it covers
+/// most of the text of the others, and to the first of them if it covers all.
+priv fn places(rows: [Laid], strips: [(f64, f64)]) -> Vec<Vec<u64>> {
+    // From where to where the text of each column goes.
+    let taken: Vec<(f64, f64)> = Vec.filled(strips.len() + 1, (1.0e9, -1.0e9))
+    for r in rows { for c in r.cells {
+        let (a, b) = columns_under(c, strips)
+        if a == b { taken[a] = (std.f64.min(taken[a].0, c.x0), std.f64.max(taken[a].1, c.x1)) }
+    } }
+    let out: Vec<Vec<u64>> = []
+    for r in rows {
+        let row: Vec<u64> = []
+        for c in r.cells {
+            let (a, b) = columns_under(c, strips)
+            let (best, most) = (a, -1.0e9f64)
+            for k in a..=b {
+                let share = std.f64.min(c.x1, taken[k].1) - std.f64.max(c.x0, taken[k].0)
+                if share > most || rows[0].right && share == most { best = k; most = share }
+            }
+            row.push(best)
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// The first and the last column that a cell stands in.
+priv fn columns_under(c: Cell, strips: [(f64, f64)]) -> (u64, u64) {
+    let (first, last) = (0u64, 0u64)
+    for (lo, hi) in strips { let mid = (lo + hi) / 2.0; if c.x0 >= mid { first += 1 }; if c.x1 > mid { last += 1 } }
+    (first, std.num.max(first, last))
+}
+
+/// Every row with as many cells as there are columns, in reading order.
+priv fn as_markdown(rows: [Laid], t: Table) -> str {
+    let all: [Laid] = rows[t.from..t.end]
+    let at = places(all, t.strips)
+    let right = all[0].right
+    let out = ""
+    for i in 0..all.len() {
+        let line: Vec<str> = Vec.filled(t.strips.len() + 1, "")
+        for k in 0..all[i].cells.len() {
+            let (text, old) = (in_cell(all[i].cells[k].text), line[at[i][k]].clone())
+            line[at[i][k]] = if old.is_empty() { text } else if right { "$text $old" } else { "$old $text" }
+        }
+        if right { line.reverse() }
+        out.push("| ${std.text.join(line, " | ")} |\n")
+        if i == 0 { out.push("|"); for _ in 0..line.len() { out.push(" --- |") }; out.push("\n") }
+    }
+    out
+}
+
+/// A bar inside a cell would begin the next one. A backslash before it would undo the one that is put there.
+priv fn in_cell(s: str) -> str {
+    if !s.contains("|") { return s.clone() }
+    let (out, slashes) = ("", 0u64)
+    for c in s.chars() {
+        if c == '|' { for _ in 0..=slashes { out.push("\\") } }
+        slashes = if c == '\\' { slashes + 1 } else { 0 }
+        out.push_char(c)
+    }
+    out
+}
